@@ -1,0 +1,36 @@
+# For central, after applying the machine provider's example/central-rbac.yaml.
+# Replace tenant-a in both files with one namespace dedicated to this Shoot.
+# The machine role already includes read access to Networks. Only for
+# managed Networks, grant gardener-machines create and delete as well.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gardener-nodes
+  namespace: tenant-a
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gardener-nodes
+  namespace: tenant-a
+rules:
+- apiGroups: [compute.ectobase.dev]
+  resources: [machines]
+  verbs: [get]
+- apiGroups: [evpn.ectobase.dev]
+  resources: [networkleases]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gardener-nodes
+  namespace: tenant-a
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gardener-nodes
+subjects:
+- kind: ServiceAccount
+  name: gardener-nodes
+  namespace: tenant-a

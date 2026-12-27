@@ -1,0 +1,24 @@
+apiVersion: operator.gardener.cloud/v1alpha1
+kind: Extension
+metadata:
+  name: provider-ectobase
+spec:
+  resources:
+  - kind: Infrastructure
+    type: ectobase
+  - kind: ControlPlane
+    type: ectobase
+  - kind: Worker
+    type: ectobase
+  deployment:
+    extension:
+      policy: OnDemand
+      injectGardenKubeconfig: true
+      helm:
+        ociRepository:
+          repository: ghcr.io/christianhuening/gardener-extension-provider-ectobase/charts/provider-ectobase
+          tag: 0.1.0
+      values:
+        image: ghcr.io/christianhuening/gardener-extension-provider-ectobase:v0.1.0
+        mcmImage: ghcr.io/christianhuening/machine-controller-manager-provider-ectobase:v0.1.0
+        privateNetworks: false

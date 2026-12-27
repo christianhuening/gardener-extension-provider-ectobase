@@ -1,0 +1,96 @@
+{{- $name := "gardener-extension-provider-ectobase" -}}
+{{- $image := default (printf "ghcr.io/christianhuening/gardener-extension-provider-ectobase:%s" .Chart.AppVersion) .Values.image -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    high-availability-config.resources.gardener.cloud/type: server
+spec:
+  replicas: {{ .Values.replicaCount }}
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}
+        networking.gardener.cloud/to-runtime-apiserver: allowed
+        networking.gardener.cloud/to-dns: allowed
+        networking.gardener.cloud/to-public-networks: allowed
+        networking.resources.gardener.cloud/to-all-shoots-kube-apiserver-tcp-443: allowed
+        networking.resources.gardener.cloud/to-garden-virtual-garden-kube-apiserver-tcp-443: allowed
+        {{- if .Values.privateNetworks }}
+        networking.gardener.cloud/to-private-networks: allowed
+        {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      priorityClassName: gardener-system-900
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: {{ $name }}
+        image: {{ $image | quote }}
+        args:
+        - {{ printf "--image=%s" $image | quote }}
+        - {{ printf "--mcm-image=%s" (required "mcmImage is required" .Values.mcmImage) | quote }}
+        - --private-networks={{ .Values.privateNetworks }}
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        ports:
+        - name: webhook
+          containerPort: 9443
+        - name: health
+          containerPort: 8081
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: health
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: health
+          initialDelaySeconds: 30
+        resources:
+          {{- toYaml .Values.resources | nindent 10 }}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: webhook
+          mountPath: /tmp
+      volumes:
+      - name: webhook
+        emptyDir:
+          medium: Memory
+          sizeLimit: 8Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    networking.resources.gardener.cloud/from-world-to-ports: '[{"protocol":"TCP","port":9443}]'
+    networking.resources.gardener.cloud/from-all-webhook-targets-allowed-ports: '[{"protocol":"TCP","port":9443}]'
+    networking.resources.gardener.cloud/namespace-selectors: '[{"matchLabels":{"kubernetes.io/metadata.name":"garden"}},{"matchLabels":{"gardener.cloud/role":"shoot"}}]'
+    networking.resources.gardener.cloud/pod-label-selector-namespace-alias: extensions
+spec:
+  selector:
+    app.kubernetes.io/name: {{ $name }}
+  ports:
+  - name: webhook
+    port: 443
+    protocol: TCP
+    targetPort: 9443

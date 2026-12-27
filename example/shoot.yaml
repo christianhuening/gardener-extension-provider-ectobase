@@ -1,0 +1,50 @@
+apiVersion: core.gardener.cloud/v1beta1
+kind: Shoot
+metadata:
+  name: lab
+  namespace: garden-demo
+spec:
+  cloudProfile:
+    kind: CloudProfile
+    name: ectobase-lab
+  credentialsBindingName: ectobase-lab
+  region: lab
+  purpose: testing
+  kubernetes:
+    version: 1.37.0
+  networking:
+    type: calico
+    nodes: 10.12.0.0/24
+    pods: 100.96.0.0/11
+    services: 100.64.0.0/13
+    providerConfig:
+      apiVersion: calico.networking.extensions.gardener.cloud/v1alpha1
+      kind: NetworkConfig
+      overlay:
+        enabled: true
+  provider:
+    type: ectobase
+    infrastructureConfig:
+      apiVersion: ectobase.provider.extensions.gardener.cloud/v1alpha1
+      kind: InfrastructureConfig
+      network:
+        name: blue
+        class: evpn
+        managed: false
+    workers:
+    - name: cpu
+      machine:
+        type: small
+        image:
+          name: gardenlinux
+          version: 1.0.0
+        architecture: amd64
+      volume:
+        type: ceph
+        size: 20Gi
+      zones: [lab-a]
+      minimum: 1
+      maximum: 2
+      maxSurge: 1
+      maxUnavailable: 0
+      updateStrategy: AutoRollingUpdate
