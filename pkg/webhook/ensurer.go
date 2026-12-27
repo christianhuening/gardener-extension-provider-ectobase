@@ -54,6 +54,8 @@ func (e Ensurer) EnsureMachineControllerManagerDeployment(ctx context.Context, g
 	pod.Spec.Containers = wh.EnsureContainerWithName(pod.Spec.Containers, sidecar)
 	pod.Spec.Volumes = wh.EnsureVolumeWithName(pod.Spec.Volumes, volume)
 	metav1.SetMetaDataLabel(&pod.ObjectMeta, constants.LabelNetworkPolicyToPublicNetworks, constants.LabelNetworkPolicyAllowed)
+	// Gardenlet sets the private network label on MCM by default.
+	delete(pod.Labels, constants.LabelNetworkPolicyToPrivateNetworks)
 	if e.PrivateNetworks {
 		metav1.SetMetaDataLabel(&pod.ObjectMeta, constants.LabelNetworkPolicyToPrivateNetworks, constants.LabelNetworkPolicyAllowed)
 	}

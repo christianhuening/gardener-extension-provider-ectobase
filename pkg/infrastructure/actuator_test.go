@@ -56,7 +56,7 @@ func network() *evpn.Network {
 	return &evpn.Network{
 		ObjectMeta: metav1.ObjectMeta{Name: "blue", Namespace: "tenant", UID: "net-uid"},
 		Spec:       evpn.NetworkSpec{CIDR: "10.10.0.0/24"},
-		Status:     evpn.NetworkStatus{MTU: 1450, Conditions: []metav1.Condition{{Type: "Ready", Status: "True"}}},
+		Status:     evpn.NetworkStatus{VNI: 1, MTU: 1450, Conditions: []metav1.Condition{{Type: "Ready", Status: "True"}}},
 	}
 }
 
@@ -96,6 +96,7 @@ func TestInfrastructureRejectsUnusableNetworks(t *testing.T) {
 		name   string
 		change func(*evpn.Network, *controller.Cluster, *ext.Infrastructure)
 	}{
+		{"missing VNI", func(n *evpn.Network, _ *controller.Cluster, _ *ext.Infrastructure) { n.Status.VNI = 0 }},
 		{"not ready", func(n *evpn.Network, _ *controller.Cluster, _ *ext.Infrastructure) { n.Status.Conditions = nil }},
 		{"wrong CIDR", func(n *evpn.Network, _ *controller.Cluster, _ *ext.Infrastructure) { n.Spec.CIDR = "10.11.0.0/24" }},
 		{"dual stack", func(_ *evpn.Network, c *controller.Cluster, _ *ext.Infrastructure) {
@@ -207,5 +208,54 @@ func TestManagedNetworkCannotBeRetargetedOrReplaced(t *testing.T) {
 	}
 	if err := central.Get(ctx, client.ObjectKeyFromObject(n), n); err != nil {
 		t.Error("deleted replacement")
+	}
+}
+
+func TestFreshSeedRefusesReplacementEvenIfItCarriesShootLabels(t *testing.T) {
+	ctx := t.Context()
+	n := network()
+	n.Spec.MTU = 1400
+	n.Labels = map[string]string{"gardener.ectobase.dev/cluster": "shoot-a"}
+	source, old, cluster, _, _ := setup(t, managed, n)
+	if err := source.Reconcile(ctx, logr.Discard(), old, cluster); err != nil {
+		t.Fatal(err)
+	}
+	replacement := n.DeepCopy()
+	replacement.UID = "successor"
+	target, fresh, _, _, central := setup(t, managed, replacement)
+	// The gardenlet restores status.state and .resources only, never providerStatus.
+	fresh.Status.State = old.Status.State
+	if err := target.Restore(ctx, logr.Discard(), fresh, cluster); err == nil {
+		t.Error("accepted replacement network during restore")
+	}
+	if err := target.Delete(ctx, logr.Discard(), fresh, cluster); err == nil {
+		t.Error("accepted replacement for deletion")
+	}
+	if err := central.Get(ctx, client.ObjectKeyFromObject(replacement), &evpn.Network{}); err != nil {
+		t.Error("removed replacement")
+	}
+}
+
+func TestDeletionUsesOnlyRecordedIntent(t *testing.T) {
+	ctx := t.Context()
+	log := logr.Discard()
+	wrong := strings.Replace(managed, "managed", "managd", 1)
+	a, i, c, _, _ := setup(t, wrong)
+	if err := a.Reconcile(ctx, log, i, c); err == nil {
+		t.Fatal("expected typo to fail")
+	}
+	if err := a.Delete(ctx, log, i, c); err != nil {
+		t.Fatalf("unprovisioned infrastructure cannot be cleared: %v", err)
+	}
+	a, i, c, _, central := setup(t, managed)
+	if err := a.Reconcile(ctx, log, i, c); err == nil {
+		t.Fatal("expected waiting for EVPN")
+	}
+	i.Spec.ProviderConfig.Raw = []byte(wrong)
+	if err := a.Delete(ctx, log, i, c); err != nil {
+		t.Fatalf("cleanup blocked by invalid spec: %v", err)
+	}
+	if err := central.Get(ctx, client.ObjectKeyFromObject(network()), &evpn.Network{}); !apierrors.IsNotFound(err) {
+		t.Fatal("network left behind")
 	}
 }

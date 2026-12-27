@@ -21,7 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/apis"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/credentials"
 )
 
 const (
@@ -31,31 +31,29 @@ const (
 )
 
 type Actuator struct {
-	Seed            client.Client
-	Image           string
-	PrivateNetworks bool
+	InstallationNamespace string
+	Seed                  client.Client
+	Image                 string
+	PrivateNetworks       bool
 }
 
 func (a *Actuator) Reconcile(ctx context.Context, _ logr.Logger, cp *ext.ControlPlane, c *controller.Cluster) (bool, error) {
 	if cp.Spec.ProviderConfig != nil {
 		return false, fmt.Errorf("controlPlaneConfig is unsupported")
 	}
-	if c == nil || c.Shoot == nil || c.Shoot.UID == "" || cp.Spec.SecretRef.Namespace != cp.Namespace {
-		return false, fmt.Errorf("missing Shoot identity or cross-namespace secret reference")
+	if c == nil || c.Shoot == nil || c.Shoot.UID == "" {
+		return false, fmt.Errorf("missing Shoot identity")
 	}
 	var network apis.InfrastructureStatus
 	if err := apis.Decode(cp.Spec.InfrastructureProviderStatus, "InfrastructureStatus", &network); err != nil {
 		return false, err
 	}
-	secret, err := controller.GetSecretByReference(ctx, a.Seed, &cp.Spec.SecretRef)
+	conn, err := credentials.Lookup(ctx, a.Seed, cp.Namespace, cp.Spec.SecretRef)
 	if err != nil {
 		return false, err
 	}
-	_, ns, err := provider.Central(secret)
-	if err != nil {
-		return false, err
-	}
-	if ns != network.Namespace || network.NetworkUID == "" || network.NetworkClass == "" || network.Network == "" {
+	secret := conn.Secret
+	if conn.Tenant != network.Namespace || network.NetworkUID == "" || network.NetworkClass == "" || network.Network == "" {
 		return false, fmt.Errorf("missing tenant infrastructure or unexpected namespace")
 	}
 	if strings.TrimSpace(string(secret.Data["nodeToken"])) == "" {
@@ -93,7 +91,12 @@ func (a *Actuator) Reconcile(ctx context.Context, _ logr.Logger, cp *ext.Control
 	if err != nil {
 		return false, err
 	}
-	return requeue, mr.CreateForSeed(ctx, a.Seed, cp.Namespace, seedResource, false, map[string][]byte{"deployment.json": data})
+	workload, err := recoveryRBAC(cp.Namespace, a.InstallationNamespace)
+	if err != nil {
+		return false, err
+	}
+	workload["deployment.json"] = data
+	return requeue, mr.CreateForSeed(ctx, a.Seed, cp.Namespace, seedResource, false, workload)
 }
 
 func (a *Actuator) Restore(ctx context.Context, log logr.Logger, cp *ext.ControlPlane, c *controller.Cluster) (bool, error) {

@@ -9,11 +9,14 @@ import (
 	"strings"
 	"testing"
 
-	auth "k8s.io/api/authentication/v1"
+	resources "github.com/gardener/gardener/pkg/apis/resources/v1alpha1"
+	kubeutils "github.com/gardener/gardener/pkg/utils/kubernetes"
+	apps "k8s.io/api/apps/v1"
+	core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/yaml"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -66,15 +69,63 @@ func installChart(t *testing.T, seed client.Client, config *rest.Config, namespa
 	if !sawService || !sawDeployment {
 		t.Fatal("missing service or deployment")
 	}
-	cs, err := kubernetes.NewForConfig(config)
+	return accountConfig(t, config, namespace, extension)
+}
+
+func testMCMPermissions(t *testing.T, seed client.Client, config *rest.Config) {
+	t.Helper()
+	ctx := t.Context()
+	c, err := client.New(config, client.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := cs.CoreV1().ServiceAccounts(namespace).CreateToken(t.Context(), extension, &auth.TokenRequest{}, metav1.CreateOptions{})
-	if err != nil {
+	key := client.ObjectKey{Namespace: shootNS, Name: "machine-controller-manager"}
+	labels := map[string]string{"role": key.Name}
+	dep := &apps.Deployment{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}, Spec: apps.DeploymentSpec{
+		Selector: &metav1.LabelSelector{MatchLabels: labels}, Template: core.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: core.PodSpec{Containers: []core.Container{{Name: "mcm", Image: "test"}}}},
+	}}
+	if err := seed.Create(ctx, dep); err != nil {
 		t.Fatal(err)
 	}
-	restricted := rest.AnonymousClientConfig(config)
-	restricted.BearerToken = token.Status.Token
-	return restricted
+	applyManagedResource(t, seed, "extension-controlplane-seed")
+	for _, n := range []int32{0, 1} {
+		if err := kubeutils.ScaleDeployment(ctx, c, key, n); err != nil {
+			t.Fatalf("scaling MCM: %v", err)
+		}
+	}
+	if err := kubeutils.ScaleDeployment(ctx, c, client.ObjectKey{Namespace: shootNS, Name: "kube-apiserver"}, 0); !apierrors.IsForbidden(err) {
+		t.Fatalf("unexpected permission to scale a control plane: %v", err)
+	}
+	if err := c.List(ctx, &core.PodList{}, client.InNamespace(shootNS)); err != nil {
+		t.Fatal(err)
+	}
+	for _, ns := range []string{shootNS, "tenant"} {
+		err := c.Delete(ctx, &core.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "missing"}})
+		if (ns == shootNS && !apierrors.IsNotFound(err)) || (ns != shootNS && !apierrors.IsForbidden(err)) {
+			t.Errorf("unexpected pod removal rights in %s: %v", ns, err)
+		}
+	}
+}
+
+// The test API has no gardener-resource-manager. Install its inputs directly.
+func applyManagedResource(t *testing.T, seed client.Client, name string) {
+	t.Helper()
+	ctx := t.Context()
+	mr := &resources.ManagedResource{}
+	if err := seed.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: name}, mr); err != nil {
+		t.Fatal(err)
+	}
+	secret := &core.Secret{}
+	if err := seed.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: mr.Spec.SecretRefs[0].Name}, secret); err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range secret.Data {
+		obj := &unstructured.Unstructured{}
+		if err := obj.UnmarshalJSON(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := seed.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

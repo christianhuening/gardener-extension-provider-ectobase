@@ -14,6 +14,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/apis"
+	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/credentials"
 )
 
 func shootRBAC(sa string) (map[string][]byte, error) {
@@ -48,17 +49,11 @@ func (a *Actuator) deployment(secret *core.Secret, n apis.InfrastructureStatus, 
 	if a.PrivateNetworks {
 		labels["networking.gardener.cloud/to-private-networks"] = "allowed"
 	}
-	local := core.LocalObjectReference{Name: secret.Name}
-	central := core.Volume{Name: "central", VolumeSource: core.VolumeSource{Projected: &core.ProjectedVolumeSource{Sources: []core.VolumeProjection{
-		{Secret: &core.SecretProjection{LocalObjectReference: local, Items: []core.KeyToPath{
-			{Key: "endpoint", Path: "endpoint"}, {Key: "namespace", Path: "namespace"}, {Key: "nodeToken", Path: "token"},
-		}}},
-		{Secret: &core.SecretProjection{LocalObjectReference: local, Items: []core.KeyToPath{{Key: "caBundle", Path: "caBundle"}}, Optional: ptr.To(true)}},
-	}}}}
+	central := credentials.NodeVolume(secret.Name)
 	controller := core.Container{
 		Name: name, Image: a.Image, Args: []string{"--mode=nodes", "--shoot-uid=" + uid, "--kubeconfig=" + gardener.PathGenericKubeconfig,
 			"--network=" + n.Network, "--network-uid=" + n.NetworkUID, "--network-class=" + n.NetworkClass, "--tenant=" + n.Namespace},
-		VolumeMounts: []core.VolumeMount{{Name: central.Name, MountPath: "/var/run/secrets/ectobase", ReadOnly: true}},
+		VolumeMounts: []core.VolumeMount{{Name: central.Name, MountPath: credentials.NodeMount, ReadOnly: true}},
 		Resources:    core.ResourceRequirements{Requests: core.ResourceList{core.ResourceCPU: resource.MustParse("50m"), core.ResourceMemory: resource.MustParse("64Mi")}},
 		SecurityContext: &core.SecurityContext{AllowPrivilegeEscalation: ptr.To(false), ReadOnlyRootFilesystem: ptr.To(true), RunAsNonRoot: ptr.To(true),
 			SeccompProfile: &core.SeccompProfile{Type: core.SeccompProfileTypeRuntimeDefault}, Capabilities: &core.Capabilities{Drop: []core.Capability{"ALL"}}},
@@ -69,4 +64,27 @@ func (a *Actuator) deployment(secret *core.Secret, n apis.InfrastructureStatus, 
 			Template: core.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: map[string]string{"ectobase.dev/credentials-version": secret.ResourceVersion}},
 				Spec: core.PodSpec{AutomountServiceAccountToken: ptr.To(false), Containers: []core.Container{controller}, Volumes: []core.Volume{central}}},
 		}}
+}
+
+// During hibernation and restore Gardener scales MCM. Its recovery path can
+// restart a stuck MCM pod. Grant both operations only in this Shoot namespace.
+func recoveryRBAC(namespace, installation string) (map[string][]byte, error) {
+	const roleName = "ectobase-mcm-recovery"
+	meta := metav1.ObjectMeta{Name: roleName, Namespace: namespace}
+	role, err := json.Marshal(&rbac.Role{
+		TypeMeta: metav1.TypeMeta{APIVersion: rbac.SchemeGroupVersion.String(), Kind: "Role"}, ObjectMeta: meta,
+		Rules: []rbac.PolicyRule{
+			{APIGroups: []string{"apps"}, Resources: []string{"deployments/scale"}, Verbs: []string{"patch"}, ResourceNames: []string{"machine-controller-manager"}},
+			{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"delete"}},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	binding, err := json.Marshal(&rbac.RoleBinding{
+		TypeMeta: metav1.TypeMeta{APIVersion: rbac.SchemeGroupVersion.String(), Kind: "RoleBinding"}, ObjectMeta: meta,
+		RoleRef:  rbac.RoleRef{APIGroup: rbac.GroupName, Kind: "Role", Name: roleName},
+		Subjects: []rbac.Subject{{Kind: "ServiceAccount", Name: "gardener-extension-provider-ectobase", Namespace: installation}},
+	})
+	return map[string][]byte{"role.json": role, "binding.json": binding}, err
 }

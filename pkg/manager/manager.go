@@ -44,9 +44,16 @@ type Options struct {
 	PrivateNetworks                              bool
 }
 
-func (o Options) Run(ctx context.Context, config *rest.Config) error {
+func (o Options) Validate() error {
 	if o.Namespace == "" || o.Image == "" || o.MCMImage == "" {
 		return fmt.Errorf("require installation namespace, controller image and MCM image")
+	}
+	return nil
+}
+
+func (o Options) Run(ctx context.Context, config *rest.Config) error {
+	if err := o.Validate(); err != nil {
+		return err
 	}
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{controller.AddToScheme, machine.AddToScheme, vpa.AddToScheme, druid.AddToScheme} {
@@ -97,11 +104,11 @@ func (o Options) register(ctx context.Context, mgr manager.Manager) error {
 		return err
 	}
 	if err := cp.Add(mgr, cp.AddArgs{Type: provider.Type, ExtensionClasses: classes, Predicates: cp.DefaultPredicates(ctx, mgr, false),
-		Actuator: &controlplane.Actuator{Seed: seed, Image: o.Image, PrivateNetworks: o.PrivateNetworks}}); err != nil {
+		Actuator: &controlplane.Actuator{InstallationNamespace: o.Namespace, Seed: seed, Image: o.Image, PrivateNetworks: o.PrivateNetworks}}); err != nil {
 		return err
 	}
 	if err := workers.Add(ctx, mgr, workers.AddArgs{Type: provider.Type, ExtensionClasses: classes, Predicates: workers.DefaultPredicates(ctx, mgr, false),
-		Actuator: genericactuator.NewActuator(mgr, garden, worker.Factory{Seed: seed}, nil)}); err != nil {
+		Actuator: worker.Actuator{Seed: seed, Reader: mgr.GetAPIReader(), Actuator: genericactuator.NewActuator(mgr, garden, worker.Factory{Seed: seed}, nil)}}); err != nil {
 		return err
 	}
 	if err := heartbeat.Add(mgr, heartbeat.AddArgs{ExtensionName: admission.Name, Namespace: o.Namespace, RenewIntervalSeconds: 30, Clock: clock.RealClock{}}); err != nil {

@@ -4,20 +4,23 @@ package integration_test
 
 import (
 	"context"
-	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
-	"github.com/gardener/gardener/extensions/pkg/controller"
-	"k8s.io/apimachinery/pkg/runtime"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
+	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
+	"github.com/gardener/gardener/extensions/pkg/controller"
 	"github.com/gardener/gardener/pkg/extensions"
+	machine "github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
 	admission "k8s.io/api/admissionregistration/v1"
 	coordination "k8s.io/api/coordination/v1"
 	core "k8s.io/api/core/v1"
+	apiext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -30,11 +33,11 @@ func TestSeed(t *testing.T) {
 		t.Skip("use make integration with setup-envtest")
 	}
 	dir := filepath.Join(os.Getenv("GARDENER_DIR"), "example", "seed-crds")
-	paths := []string{filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networks.yaml")}
+	paths := []string{filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networks.yaml"), filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networkleases.yaml")}
 	for _, crd := range []string{"extensions.gardener.cloud_clusters", "extensions.gardener.cloud_infrastructures", "extensions.gardener.cloud_controlplanes", "extensions.gardener.cloud_workers", "extensions.gardener.cloud_operatingsystemconfigs", "resources.gardener.cloud_managedresources", "machine.sapcloud.io_machineclasses", "machine.sapcloud.io_machines", "machine.sapcloud.io_machinesets", "machine.sapcloud.io_machinedeployments", "autoscaling.k8s.io_verticalpodautoscalers"} {
 		paths = append(paths, filepath.Join(dir, "10-crd-"+crd+".yaml"))
 	}
-	testEnv := &envtest.Environment{CRDDirectoryPaths: paths, ErrorIfCRDPathMissing: true}
+	testEnv := &envtest.Environment{CRDs: []*apiext.CustomResourceDefinition{machineFixture()}, CRDDirectoryPaths: paths, ErrorIfCRDPathMissing: true}
 	config, err := testEnv.Start()
 	if err != nil {
 		t.Fatal(err)
@@ -47,11 +50,12 @@ func TestSeed(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{controller.AddToScheme, evpn.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{controller.AddToScheme, evpn.AddToScheme, compute.AddToScheme, machine.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
 	}
+	metav1.AddToGroupVersion(scheme, machine.SchemeGroupVersion)
 	seed, err := client.New(config, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +106,8 @@ func TestSeed(t *testing.T) {
 		for _, config := range hooks.Items {
 			for _, hook := range config.Webhooks {
 				service := hook.ClientConfig.Service
-				if service != nil && service.Namespace == ns && service.Name == "gardener-extension-provider-ectobase" && len(hook.ClientConfig.CABundle) > 0 && hook.NamespaceSelector != nil && hook.ObjectSelector != nil {
+				owner := metav1.GetControllerOf(&config)
+				if owner != nil && owner.Kind == "Namespace" && owner.Name == ns && owner.UID != "" && service != nil && service.Namespace == ns && service.Name == "gardener-extension-provider-ectobase" && len(hook.ClientConfig.CABundle) > 0 && hook.NamespaceSelector != nil && hook.ObjectSelector != nil {
 					webhook = hook
 					return true, nil
 				}
@@ -113,6 +118,13 @@ func TestSeed(t *testing.T) {
 		t.Fatalf("expected heartbeat and CA-backed seed webhook: %v", err)
 	}
 
-	testReconciliation(t, seed, config)
-	testAdmission(t, port, webhook)
+	t.Run("registration", func(t *testing.T) {
+		if webhook.ClientConfig.Service.Port == nil || *webhook.ClientConfig.Service.Port != 443 {
+			t.Fatal("unexpected webhook service port")
+		}
+	})
+	t.Run("controllers", func(t *testing.T) {
+		testReconciliation(t, seed, config, restricted)
+		testAdmission(t, port, webhook)
+	})
 }

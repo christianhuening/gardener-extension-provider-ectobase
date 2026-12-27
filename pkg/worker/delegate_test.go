@@ -4,15 +4,19 @@ package worker_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
+	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase/client-go/clientset/versioned/fake"
 	"github.com/gardener/gardener/extensions/pkg/controller"
 	garden "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	ext "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
+	"github.com/gardener/gardener/pkg/extensions"
 	machine "github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
 	mcm "github.com/gardener/machine-controller-manager/pkg/util/provider/driver"
+	"github.com/go-logr/logr"
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -24,6 +28,7 @@ import (
 
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/worker"
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/driver"
+	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 const namespace = "shoot--demo--test"
@@ -66,10 +71,10 @@ func fixture(t *testing.T) (client.Client, *ext.Worker, *controller.Cluster) {
 
 type registry struct{}
 
-func (registry) Publish(context.Context, string, string, []byte) (string, error) {
+func (registry) Publish(context.Context, provider.Identity, []byte) (string, error) {
 	return "registry.example.org/config@sha256:" + strings.Repeat("a", 64), nil
 }
-func (registry) Delete(context.Context, string, string) error { return nil }
+func (registry) Delete(context.Context, provider.Identity, string) error { return nil }
 
 func TestWorkerClassesDriveEctobaseAcrossZones(t *testing.T) {
 	seed, w, c := fixture(t)
@@ -94,6 +99,12 @@ func TestWorkerClassesDriveEctobaseAcrossZones(t *testing.T) {
 		klass := &machine.MachineClass{}
 		if err := seed.Get(ctx, client.ObjectKey{Namespace: namespace, Name: dep.ClassName}, klass); err != nil {
 			t.Fatal(err)
+		}
+		var identity struct {
+			NetworkUID string `json:"networkUID"`
+		}
+		if err := json.Unmarshal(klass.ProviderSpec.Raw, &identity); err != nil || identity.NetworkUID != "net-uid" {
+			t.Fatal("MachineClass missing observed network UID")
 		}
 		nt := klass.NodeTemplate
 		if nt == nil || nt.Region != "lab" || nt.Zone != w.Spec.Pools[0].Zones[i] || nt.Capacity.Cpu().Value() != 2 || nt.Capacity.Memory().String() != "4Gi" {
@@ -121,7 +132,9 @@ func TestWorkerClassesDriveEctobaseAcrossZones(t *testing.T) {
 		}
 		creds.Data["userData"] = secret.Data["userData"]
 		central := fake.NewSimpleClientset()
-		_, err = driver.WithClients(central, registry{}).CreateMachine(ctx, &mcm.CreateMachineRequest{
+		_, err = driver.WithClients(central, func(_ context.Context, namespace, name string) (*evpn.Network, error) {
+			return &evpn.Network{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: "net-uid"}, Status: evpn.NetworkStatus{VNI: 7, MTU: 1400, Conditions: []metav1.Condition{{Type: evpn.ConditionReady, Status: metav1.ConditionTrue}}}}, nil
+		}, registry{}).CreateMachine(ctx, &mcm.CreateMachineRequest{
 			Machine: &machine.Machine{ObjectMeta: metav1.ObjectMeta{Name: "worker-1", UID: "original-uid"}}, MachineClass: klass, Secret: creds})
 		if err != nil {
 			t.Fatal(err)
@@ -253,5 +266,115 @@ func TestOmittedPoolZonesUseOnlyItsRegion(t *testing.T) {
 		if dep.Strategy.RollingUpdate.MaxSurge.IntValue() == 0 {
 			t.Fatal("each zone must be able to roll safely")
 		}
+	}
+}
+
+func TestRestoreImagesFromGardenletState(t *testing.T) {
+	ctx := t.Context()
+	source, w, c := fixture(t)
+	d, err := (worker.Factory{Seed: source}).WorkerDelegate(ctx, w, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps, err := d.GenerateMachineDeployments(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = d.UpdateMachineImagesStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.Status.Resources) != 1 || w.Status.State != nil {
+		t.Fatal("expected a reference to image metadata without occupying Gardener machine state")
+	}
+	ref := w.Status.Resources[0].ResourceRef
+	if ref.Kind != "ConfigMap" || ref.APIVersion != "v1" {
+		t.Fatalf("unexpected resource %+v", ref)
+	}
+	data := &core.ConfigMap{}
+	if err := source.Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, data); err != nil {
+		t.Fatal(err)
+	}
+	data.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := &garden.ShootState{Spec: garden.ShootStateSpec{
+		Extensions: []garden.ExtensionResourceState{{Kind: "Worker", Name: &w.Name, Resources: w.Status.Resources}},
+		Resources:  []garden.ResourceData{{CrossVersionObjectReference: ref, Data: runtime.RawExtension{Raw: raw}}},
+	}}
+	target, fresh, cluster := fixture(t)
+	if err := extensions.RestoreExtensionObjectState(ctx, target, snapshot, fresh, "Worker"); err != nil {
+		t.Fatal(err)
+	}
+	cluster.CloudProfile.Spec.ProviderConfig.Raw = []byte(strings.Replace(string(cluster.CloudProfile.Spec.ProviderConfig.Raw), "1.0.0", "2.0.0", 1))
+	restored, err := (worker.Factory{Seed: target}).WorkerDelegate(ctx, fresh, cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := restored.GenerateMachineDeployments(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next[0].ClassName != deps[0].ClassName {
+		t.Error("restore changed a running disk")
+	}
+}
+
+func TestDeleteDoesNotRebuildRemovedPools(t *testing.T) {
+	ctx := t.Context()
+	seed, w, c := fixture(t)
+	f := worker.Factory{Seed: seed}
+	original, err := f.WorkerDelegate(ctx, w, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = original.DeployMachineClasses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.CloudProfile = nil
+	w.Spec.Pools[0].UserDataSecretRef.Name = "gone"
+	w.Spec.SecretRef.Name = "rotated"
+	d, err := f.WorkerDelegate(ctx, w, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = d.PreDeleteHook(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = d.DeployMachineClasses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	list := &machine.MachineClassList{}
+	if err = seed.List(ctx, list); err != nil || len(list.Items) != 2 {
+		t.Fatalf("expected the original two classes: %v", err)
+	}
+	for _, class := range list.Items {
+		if class.CredentialsSecretRef.Name != "rotated" {
+			t.Error("original class still points at obsolete credentials")
+		}
+	}
+}
+
+func TestDeleteOfUnprovisionedWorkerNeedsNoCredentialsFinalizer(t *testing.T) {
+	seed, w, c := fixture(t)
+	a := worker.Actuator{Seed: seed, Reader: seed}
+	c.CloudProfile = nil
+	if err := a.Delete(t.Context(), logr.Discard(), w, c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRejectAmbiguousZoneMapping(t *testing.T) {
+	seed, w, c := fixture(t)
+	w.Spec.Pools[0].Zones = []string{"lab-a"}
+	profile := c.CloudProfile.Spec.ProviderConfig
+	profile.Raw = []byte(strings.Replace(string(profile.Raw), "lab-b", "lab-a", 1))
+	d, err := (worker.Factory{Seed: seed}).WorkerDelegate(t.Context(), w, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = d.DeployMachineClasses(t.Context()); err == nil {
+		t.Fatal("duplicate zone mappings must not depend on profile order")
 	}
 }

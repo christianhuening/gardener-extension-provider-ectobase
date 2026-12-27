@@ -65,3 +65,18 @@ func TestWebhookReinvocation(t *testing.T) {
 		t.Errorf("wrong kubelet options: %v", cmd)
 	}
 }
+
+func TestPrivateEgressIsOptInEvenOnPrelabelledPods(t *testing.T) {
+	const key = "networking.gardener.cloud/to-private-networks"
+	dep := &apps.Deployment{}
+	dep.Spec.Template.Labels = map[string]string{key: "allowed"}
+	for _, allow := range []bool{false, true, false} {
+		e := webhook.Ensurer{Image: "test", PrivateNetworks: allow}
+		if err := e.EnsureMachineControllerManagerDeployment(t.Context(), gardenContext{}, dep, nil); err != nil {
+			t.Fatal(err)
+		}
+		if (dep.Spec.Template.Labels[key] == "allowed") != allow {
+			t.Fatal("private egress label differs from the installation setting")
+		}
+	}
+}

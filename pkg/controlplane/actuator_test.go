@@ -62,7 +62,7 @@ func rendered(t *testing.T, c client.Client, name string) map[string][]byte {
 
 func TestHostedControlPlane(t *testing.T) {
 	seed, cp, c := fixture(t)
-	a := &controlplane.Actuator{Seed: seed, Image: "registry.example.org/extension:v1"}
+	a := &controlplane.Actuator{InstallationNamespace: "extension-provider-ectobase", Seed: seed, Image: "registry.example.org/extension:v1"}
 	for range 2 {
 		if requeue, err := a.Reconcile(t.Context(), logr.Discard(), cp, c); err != nil || requeue {
 			t.Fatalf("unexpected requeue or error %v", err)
@@ -111,7 +111,7 @@ func TestHostedControlPlane(t *testing.T) {
 func TestControlPlaneHibernationAndMigration(t *testing.T) {
 	seed, cp, c := fixture(t)
 	ctx := t.Context()
-	a := &controlplane.Actuator{Seed: seed, Image: "registry.example.org/extension:v1"}
+	a := &controlplane.Actuator{InstallationNamespace: "extension-provider-ectobase", Seed: seed, Image: "registry.example.org/extension:v1"}
 	c.Shoot.Spec.Hibernation = &garden.Hibernation{Enabled: ptr.To(true)}
 	api := &apps.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver", Namespace: namespace}, Spec: apps.DeploymentSpec{Replicas: ptr.To[int32](1)}}
 	if err := seed.Create(ctx, api); err != nil {

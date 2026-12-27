@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
-	github.com/christianhuening/machine-controller-manager-provider-ectobase v0.0.0-20261227220442-238a22f18db0
+	github.com/christianhuening/machine-controller-manager-provider-ectobase v0.0.0-20261227231015-94ab31412f59
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/ectobase/ectobase v0.0.0-20261227211157-759b039112af
 	github.com/ectobase/ectobase-provider-evpn v0.0.0-20261227193101-85ba538c0f3a
@@ -15,6 +15,7 @@ require (
 	github.com/go-logr/logr v1.4.4
 	github.com/spf13/pflag v1.1.0
 	k8s.io/api v0.37.4
+	k8s.io/apiextensions-apiserver v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/autoscaler/vertical-pod-autoscaler v1.8.1
 	k8s.io/client-go v0.37.4
@@ -237,7 +238,6 @@ require (
 	helm.sh/helm/v4 v4.3.2 // indirect
 	istio.io/api v1.32.0 // indirect
 	istio.io/client-go v1.32.0 // indirect
-	k8s.io/apiextensions-apiserver v0.37.4 // indirect
 	k8s.io/apiserver v0.37.4 // indirect
 	k8s.io/cluster-bootstrap v0.37.4 // indirect
 	k8s.io/component-helpers v0.37.4 // indirect

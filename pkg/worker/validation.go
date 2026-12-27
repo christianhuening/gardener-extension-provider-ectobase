@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/gardener/gardener/extensions/pkg/controller"
 	garden "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	ext "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -15,22 +14,17 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/apis"
+	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/credentials"
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 func (d *delegate) validateCredentials(ctx context.Context, infra apis.InfrastructureStatus) error {
-	if d.worker.Spec.SecretRef.Namespace != d.worker.Namespace {
-		return fmt.Errorf("credentials must belong to the Shoot namespace")
-	}
-	secret, err := controller.GetSecretByReference(ctx, d.seed, &d.worker.Spec.SecretRef)
+	conn, err := credentials.Lookup(ctx, d.seed, d.worker.Namespace, d.worker.Spec.SecretRef)
 	if err != nil {
 		return err
 	}
-	_, ns, err := provider.Central(secret)
-	if err != nil {
-		return err
-	}
-	if ns != infra.Namespace || infra.NetworkUID == "" {
+	secret := conn.Secret
+	if conn.Tenant != infra.Namespace || infra.NetworkUID == "" {
 		return fmt.Errorf("require a provisioned network in the selected tenant")
 	}
 	if _, ok := secret.Data["userData"]; ok {

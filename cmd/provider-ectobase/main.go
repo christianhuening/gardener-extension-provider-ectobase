@@ -8,11 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	garden "github.com/gardener/gardener/pkg/client/kubernetes"
 	"github.com/spf13/pflag"
-	core "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
@@ -21,8 +19,8 @@ import (
 
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/apis"
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/cloud"
+	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/credentials"
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/manager"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 func main() {
@@ -56,8 +54,8 @@ func run(ctx context.Context, args []string) error {
 	}
 	switch *mode {
 	case "controller":
-		if opts.Image == "" || opts.MCMImage == "" || opts.Namespace == "" {
-			return errors.New("require installation namespace, controller image and MCM image")
+		if err := opts.Validate(); err != nil {
+			return err
 		}
 		config, err := rest.InClusterConfig()
 		if err != nil {
@@ -68,7 +66,7 @@ func run(ctx context.Context, args []string) error {
 		if *shootUID == "" || *kubeconfig == "" || network.Namespace == "" || network.Network == "" || network.NetworkClass == "" || network.NetworkUID == "" {
 			return errors.New("nodes mode requires a Shoot UID, kubeconfig, tenant and network identity")
 		}
-		central, err := centralConfig("/var/run/secrets/ectobase", network.Namespace)
+		central, err := credentials.NodeConfig(credentials.NodeMount, network.Namespace)
 		if err != nil {
 			return err
 		}
@@ -88,27 +86,4 @@ func run(ctx context.Context, args []string) error {
 	default:
 		return fmt.Errorf("unknown mode %q", *mode)
 	}
-}
-
-func centralConfig(dir, tenant string) (*rest.Config, error) {
-	s := &core.Secret{Data: map[string][]byte{}}
-	for _, key := range []string{"endpoint", "namespace", "token", "caBundle"} {
-		data, err := os.ReadFile(filepath.Join(dir, key))
-		if key == "caBundle" && os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		s.Data[key] = data
-	}
-	cfg, ns, err := provider.Central(s)
-	if err != nil {
-		return nil, err
-	}
-	if ns != tenant {
-		return nil, fmt.Errorf("mounted credentials do not match tenant")
-	}
-	cfg.BearerTokenFile = filepath.Join(dir, "token")
-	return cfg, nil
 }

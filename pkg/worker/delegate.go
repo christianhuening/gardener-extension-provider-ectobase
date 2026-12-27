@@ -33,10 +33,11 @@ import (
 type Factory struct{ Seed client.Client }
 
 type delegate struct {
-	seed    client.Client
-	worker  *ext.Worker
-	cluster *controller.Cluster
-	plan    *plan
+	deleting bool
+	seed     client.Client
+	worker   *ext.Worker
+	cluster  *controller.Cluster
+	plan     *plan
 }
 
 type plan struct {
@@ -103,7 +104,7 @@ func (d *delegate) addPool(ctx context.Context, p *plan, pool ext.WorkerPool, cf
 	if mt.Architecture != nil && *mt.Architecture != arch {
 		return fmt.Errorf("architecture does not match machine type")
 	}
-	img, err := d.resolveImage(cfg.Images, pool.MachineImage, arch)
+	img, err := d.resolveImage(ctx, cfg.Images, pool.MachineImage, arch)
 	if err != nil {
 		return err
 	}
@@ -120,13 +121,17 @@ func (d *delegate) addPool(ctx context.Context, p *plan, pool ext.WorkerPool, cf
 	}
 	for i, zone := range pool.Zones {
 		region := d.worker.Spec.Region
-		z := slices.IndexFunc(cfg.Zones, func(z apis.Zone) bool { return z.Name == zone && z.Region == region })
+		matches := func(z apis.Zone) bool { return z.Name == zone && z.Region == region }
+		z := slices.IndexFunc(cfg.Zones, matches)
+		if z >= 0 && slices.ContainsFunc(cfg.Zones[z+1:], matches) {
+			return fmt.Errorf("ambiguous cell selector for zone %q", zone)
+		}
 		if z < 0 || len(cfg.Zones[z].CellSelector) == 0 {
 			return fmt.Errorf("no cell selector for zone %q", zone)
 		}
 		spec := provider.Spec{
 			ClusterID: string(d.cluster.Shoot.UID), MachineClass: pool.MachineType, VolumeClass: ptr.Deref(pool.Volume.Type, ""), RootSize: size,
-			Image: img.Reference, ImagePullSecret: img.PullSecret, Network: infra.Network, NetworkClass: infra.NetworkClass,
+			Image: img.Reference, ImagePullSecret: img.PullSecret, Network: infra.Network, NetworkUID: infra.NetworkUID, NetworkClass: infra.NetworkClass,
 			Region: region, Zone: zone, CellSelector: cfg.Zones[z].CellSelector,
 		}
 		if err := spec.Validate(); err != nil {
@@ -136,14 +141,14 @@ func (d *delegate) addPool(ctx context.Context, p *plan, pool ext.WorkerPool, cf
 		if err != nil {
 			return err
 		}
-		hash, err := worker.WorkerPoolHash(pool, d.cluster, []string{string(raw.Raw), infra.NetworkUID}, nil)
+		hash, err := worker.WorkerPoolHash(pool, d.cluster, []string{string(raw.Raw)}, nil)
 		if err != nil {
 			return err
 		}
 		name := fmt.Sprintf("%s-%s-z%d", d.cluster.Shoot.Status.TechnicalID, pool.Name, i+1)
 		className := name + "-" + hash
 		p.secrets = append(p.secrets, &core.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: className, Namespace: d.worker.Namespace, Labels: map[string]string{constants.GardenerPurpose: constants.GardenPurposeMachineClass}},
+			ObjectMeta: metav1.ObjectMeta{Name: className, Namespace: d.worker.Namespace, Labels: map[string]string{constants.GardenerPurpose: constants.GardenPurposeMachineClass, provider.ClusterLabel: spec.ClusterID}},
 			Type:       core.SecretTypeOpaque, Data: map[string][]byte{"userData": data},
 		})
 		p.classes = append(p.classes, &machine.MachineClass{
@@ -199,6 +204,9 @@ func deployment(pool ext.WorkerPool, name, className string, index int32) worker
 }
 
 func (d *delegate) DeployMachineClasses(ctx context.Context) error {
+	if d.deleting {
+		return d.refreshCredentials(ctx)
+	}
 	if err := d.prepare(ctx); err != nil {
 		return err
 	}
@@ -235,41 +243,5 @@ func (d *delegate) DeployMachineClasses(ctx context.Context) error {
 	return nil
 }
 
-func (d *delegate) resolveImage(images []apis.Image, requested ext.MachineImage, arch string) (apis.Image, error) {
-	matches := func(img apis.Image) bool {
-		return img.Name == requested.Name && img.Version == requested.Version && img.Architecture == arch
-	}
-	if i := slices.IndexFunc(images, matches); i >= 0 {
-		if slices.ContainsFunc(images[i+1:], matches) {
-			return apis.Image{}, fmt.Errorf("ambiguous disk image mapping for %s", requested.Name)
-		}
-		return images[i], nil
-	}
-	if raw := d.worker.Status.ProviderStatus; raw != nil {
-		var status apis.WorkerStatus
-		if err := apis.Decode(raw, "WorkerStatus", &status); err != nil {
-			return apis.Image{}, err
-		}
-		if i := slices.IndexFunc(status.Images, matches); i >= 0 {
-			return status.Images[i], nil
-		}
-	}
-	return apis.Image{}, worker.ErrorMachineImageNotFound(requested.Name, requested.Version, arch)
-}
-
-func (d *delegate) UpdateMachineImagesStatus(ctx context.Context) error {
-	if err := d.prepare(ctx); err != nil {
-		return err
-	}
-	raw, err := apis.Encode(apis.WorkerStatus{TypeMeta: metav1.TypeMeta{APIVersion: apis.Version, Kind: "WorkerStatus"}, Images: d.plan.images})
-	if err != nil {
-		return err
-	}
-	patch := client.MergeFrom(d.worker.DeepCopy())
-	d.worker.Status.ProviderStatus = raw
-	return d.seed.Status().Patch(ctx, d.worker, patch)
-}
 func (*delegate) PreReconcileHook(context.Context) error  { return nil }
 func (*delegate) PostReconcileHook(context.Context) error { return nil }
-func (*delegate) PreDeleteHook(context.Context) error     { return nil }
-func (*delegate) PostDeleteHook(context.Context) error    { return nil }

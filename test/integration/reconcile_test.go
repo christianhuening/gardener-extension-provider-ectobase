@@ -10,20 +10,17 @@ import (
 	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	garden "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	ext "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
-	auth "k8s.io/api/authentication/v1"
 	core "k8s.io/api/core/v1"
 	rbac "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const shootNS = "shoot--demo--test"
 
-func testReconciliation(t *testing.T, c client.Client, config *rest.Config) {
+func testReconciliation(t *testing.T, c client.Client, config, restricted *rest.Config) {
 	t.Helper()
 	ctx := t.Context()
 	create := func(obj client.Object) {
@@ -34,27 +31,18 @@ func testReconciliation(t *testing.T, c client.Client, config *rest.Config) {
 	}
 	create(&core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: shootNS}})
 	create(&core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}})
-	raw := func(s string) runtime.RawExtension { return runtime.RawExtension{Raw: []byte(s)} }
-	create(&ext.Cluster{ObjectMeta: metav1.ObjectMeta{Name: shootNS}, Spec: ext.ClusterSpec{
-		CloudProfile: raw(`{"apiVersion":"core.gardener.cloud/v1beta1","kind":"CloudProfile","metadata":{"name":"lab"},"spec":{"type":"ectobase"}}`),
-		Shoot:        raw(`{"apiVersion":"core.gardener.cloud/v1beta1","kind":"Shoot","metadata":{"name":"test","namespace":"garden-demo","uid":"shoot-a"},"spec":{"provider":{"type":"ectobase"},"networking":{"nodes":"10.12.0.0/24"}},"status":{"technicalID":"shoot--demo--test"}}`),
-	}})
+	cluster, shoot, profile := exampleCluster(t)
+	create(cluster)
 	// Use a dedicated namespace and a real, read-only service account token to
 	// stand in for Central. No write permission on EVPN Networks is granted.
 	meta := metav1.ObjectMeta{Name: "tenant-reader", Namespace: "tenant"}
 	create(&core.ServiceAccount{ObjectMeta: meta})
 	create(&rbac.Role{ObjectMeta: meta, Rules: []rbac.PolicyRule{{APIGroups: []string{"evpn.ectobase.dev"}, Resources: []string{"networks"}, Verbs: []string{"get"}}}})
 	create(&rbac.RoleBinding{ObjectMeta: meta, RoleRef: rbac.RoleRef{APIGroup: rbac.GroupName, Kind: "Role", Name: meta.Name}, Subjects: []rbac.Subject{{Kind: "ServiceAccount", Name: meta.Name, Namespace: meta.Namespace}}})
-	cs, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	token, err := cs.CoreV1().ServiceAccounts(meta.Namespace).CreateToken(ctx, meta.Name, &auth.TokenRequest{}, metav1.CreateOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	central := accountConfig(t, config, meta.Namespace, meta.Name)
 	create(&core.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cloudprovider", Namespace: shootNS}, Data: map[string][]byte{
-		"token": []byte(token.Status.Token), "endpoint": []byte(config.Host), "namespace": []byte(meta.Namespace), "caBundle": config.CAData,
+		"bootstrapRepository": []byte("registry.example.org/config"), "bootstrapUsername": []byte("writer"), "bootstrapPassword": []byte("password"), "bootstrapPullSecret": []byte("reader"),
+		"nodeToken": []byte("restricted"), "token": []byte(central.BearerToken), "endpoint": []byte(config.Host), "namespace": []byte(meta.Namespace), "caBundle": config.CAData,
 	}})
 	n := &evpn.Network{ObjectMeta: metav1.ObjectMeta{Name: "blue", Namespace: meta.Namespace}, Spec: evpn.NetworkSpec{CIDR: "10.12.0.0/24"}}
 	create(n)
@@ -62,9 +50,8 @@ func testReconciliation(t *testing.T, c client.Client, config *rest.Config) {
 	if err := c.Status().Update(ctx, n); err != nil {
 		t.Fatal(err)
 	}
-	cfg := raw(`{"apiVersion":"ectobase.provider.extensions.gardener.cloud/v1alpha1","kind":"InfrastructureConfig","network":{"name":"blue","class":"evpn"}}`)
 	i := &ext.Infrastructure{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: shootNS, Annotations: map[string]string{"gardener.cloud/operation": "reconcile"}}, Spec: ext.InfrastructureSpec{
-		DefaultSpec: ext.DefaultSpec{Type: "ectobase", ProviderConfig: &cfg}, Region: "lab", SecretRef: core.SecretReference{Name: "cloudprovider", Namespace: shootNS}}}
+		DefaultSpec: ext.DefaultSpec{Type: "ectobase", ProviderConfig: shoot.Spec.Provider.InfrastructureConfig}, Region: "lab", SecretRef: core.SecretReference{Name: "cloudprovider", Namespace: shootNS}}}
 	create(i)
 	if err := wait.PollUntilContextTimeout(ctx, 150*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
 		if err := c.Get(ctx, client.ObjectKeyFromObject(i), i); err != nil {
@@ -77,6 +64,19 @@ func testReconciliation(t *testing.T, c client.Client, config *rest.Config) {
 	if i.Status.NodesCIDR == nil || *i.Status.NodesCIDR != n.Spec.CIDR || i.Status.ProviderStatus == nil {
 		t.Fatal("missing infrastructure status")
 	}
+	cp := &ext.ControlPlane{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: shootNS, Annotations: map[string]string{"gardener.cloud/operation": "reconcile"}}, Spec: ext.ControlPlaneSpec{DefaultSpec: ext.DefaultSpec{Type: "ectobase"}, Region: i.Spec.Region, SecretRef: i.Spec.SecretRef, InfrastructureProviderStatus: i.Status.ProviderStatus}}
+	create(cp)
+	if err := wait.PollUntilContextTimeout(ctx, 150*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
+			return false, err
+		}
+		return cp.Status.LastOperation != nil && cp.Status.LastOperation.State == garden.LastOperationStateSucceeded, nil
+	}); err != nil {
+		t.Fatalf("control plane not reconciled: %v, operation %+v, error %+v", err, cp.Status.LastOperation, cp.Status.LastError)
+	}
+	testMCMPermissions(t, c, restricted)
+	testWorker(t, c, shoot, profile, i)
+	testCloudNode(t, c, config, n, i)
 	if err := c.Delete(ctx, i); err != nil {
 		t.Fatal(err)
 	}
