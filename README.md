@@ -27,7 +27,7 @@ Use [the operator guide](docs/operations.md) for all prerequisites, privileges, 
 
 Use the Go version from `go.mod`, Helm 4 and Linux. Run `make check` for chart lint, rendering, formatting, dependency checks, vet, tests, static build and CLI smoke test. Run `go test -race ./cmd/... ./pkg/...` for race detection. `make image` builds and smoke-tests the scratch image with Docker.
 
-The integration suite starts disposable Kubernetes and etcd processes. It renders and installs the Helm resources, runs the manager as the chart service account, exercises reconciliation with restricted tenant credentials, and submits a TLS AdmissionReview. It needs no Docker or existing cluster.
+The integration suite runs the extension under the Go race detector against disposable Kubernetes and etcd processes. Install a C compiler and enable cgo for this test. Run `make integration` again for each repetition because controller-runtime reserves controller names for the life of the process. It renders and installs the Helm resources, runs the manager as the chart service account, exercises reconciliation with restricted tenant credentials, and submits a TLS AdmissionReview. Gardenlet’s Worker component uses the example Shoot and CloudProfile to reconcile a hibernated pool. The suite checks class and OS Secret wiring, migration resources and MCM scaling. A separate node initialization check exercises the generated Shoot RBAC and the example tenant reader. It uses a Machine fixture and the EVPN NetworkLease CRD on the disposable API. The machine provider’s simulator test covers Central admission. Neither test requires a pre-existing cluster or local Docker.
 
 ```sh
 go mod download
