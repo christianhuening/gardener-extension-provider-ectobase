@@ -378,3 +378,46 @@ func TestRejectAmbiguousZoneMapping(t *testing.T) {
 		t.Fatal("duplicate zone mappings must not depend on profile order")
 	}
 }
+
+func TestUnavailableZoneTypes(t *testing.T) {
+	for _, scenario := range []string{"machine", "volume", "explicit", "none-available"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			seed, w, c := fixture(t)
+			w.Spec.Pools[0].Zones = nil
+			zones := c.CloudProfile.Spec.Regions[0].Zones
+			zones[0].UnavailableMachineTypes = []string{"small"}
+			switch scenario {
+			case "volume":
+				zones[0].UnavailableMachineTypes = nil
+				zones[0].UnavailableVolumeTypes = []string{"ceph"}
+			case "explicit":
+				w.Spec.Pools[0].Zones = []string{"lab-b", "lab-a"}
+			case "none-available":
+				zones[1].UnavailableVolumeTypes = []string{"ceph"}
+			}
+			d, err := (worker.Factory{Seed: seed}).WorkerDelegate(ctx, w, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.DeployMachineClasses(ctx)
+			classes := &machine.MachineClassList{}
+			if getErr := seed.List(ctx, classes); getErr != nil {
+				t.Fatal(getErr)
+			}
+			if scenario == "explicit" || scenario == "none-available" {
+				if err == nil || len(classes.Items) != 0 {
+					t.Fatal("deployed an incompatible pool")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			deps, err := d.GenerateMachineDeployments(ctx)
+			if err != nil || len(deps) != 1 || deps[0].Minimum != 3 || deps[0].Maximum != 5 || len(classes.Items) != 1 || classes.Items[0].NodeTemplate.Zone != "lab-b" {
+				t.Fatalf("expected all replicas in lab-b, got %d deployments and %d classes (%v)", len(deps), len(classes.Items), err)
+			}
+		})
+	}
+}

@@ -59,13 +59,25 @@ func (*Cloud) Zones() (cloudprovider.Zones, bool)                               
 func (*Cloud) Routes() (cloudprovider.Routes, bool)                              { return nil, false }
 func (*Cloud) Clusters() (cloudprovider.Clusters, bool)                          { return nil, false }
 
+// Keep Central response bodies out of Shoot events and controller logs.
+func readError(err error, resource, machine string) error {
+	switch {
+	case apierrors.IsUnauthorized(err):
+		return fmt.Errorf("unauthorized reading %s for %s", resource, machine)
+	case apierrors.IsForbidden(err):
+		return fmt.Errorf("forbidden to read %s for %s", resource, machine)
+	default:
+		return fmt.Errorf("cannot read %s for %s", resource, machine)
+	}
+}
+
 func (c *Cloud) machine(ctx context.Context, n *core.Node) (*compute.Machine, error) {
 	vm := &compute.Machine{}
 	if err := c.central.Get(ctx, client.ObjectKey{Namespace: c.network.Namespace, Name: n.Name}, vm); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, cloudprovider.InstanceNotFound
 		}
-		return nil, fmt.Errorf("cannot read central Machine %s", n.Name)
+		return nil, readError(err, "central Machine", n.Name)
 	}
 	uid := vm.Labels[provider.UIDLabel]
 	if !c.HasClusterID() || vm.Labels[provider.ClusterLabel] != c.clusterID || vm.Labels[provider.MachineLabel] != n.Name || uid == "" || vm.UID == "" {
@@ -110,7 +122,10 @@ func (c *Cloud) InstanceMetadata(ctx context.Context, n *core.Node) (*cloudprovi
 	}
 	lease := &evpn.NetworkLease{}
 	if err := c.central.Get(ctx, client.ObjectKey{Namespace: vm.Namespace, Name: string(vm.UID) + ".net0." + c.network.Network}, lease); err != nil {
-		return nil, fmt.Errorf("waiting for EVPN lease for Machine %s", vm.Name)
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("waiting for EVPN lease for Machine %s", vm.Name)
+		}
+		return nil, readError(err, "EVPN lease", vm.Name)
 	}
 	owner := slices.ContainsFunc(lease.OwnerReferences, func(ref metav1.OwnerReference) bool {
 		return ref.APIVersion == evpn.GroupVersion.String() && ref.Kind == "Network" && ref.Name == c.network.Network && string(ref.UID) == c.network.NetworkUID && ref.UID != ""

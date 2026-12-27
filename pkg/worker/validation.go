@@ -39,12 +39,16 @@ func (d *delegate) zones(pool ext.WorkerPool) ([]string, error) {
 	for _, region := range d.cluster.CloudProfile.Spec.Regions {
 		if region.Name == d.worker.Spec.Region {
 			for _, zone := range region.Zones {
+				if slices.Contains(zone.UnavailableMachineTypes, pool.MachineType) ||
+					slices.Contains(zone.UnavailableVolumeTypes, ptr.Deref(pool.Volume.Type, "")) {
+					continue
+				}
 				allowed = append(allowed, zone.Name)
 			}
 		}
 	}
 	if len(allowed) == 0 {
-		return nil, fmt.Errorf("no zones in region %q", d.worker.Spec.Region)
+		return nil, fmt.Errorf("no compatible zones in region %q", d.worker.Spec.Region)
 	}
 	if len(pool.Zones) == 0 {
 		return allowed, nil
@@ -52,7 +56,7 @@ func (d *delegate) zones(pool ext.WorkerPool) ([]string, error) {
 	seen := sets.New[string]()
 	for _, zone := range pool.Zones {
 		if !slices.Contains(allowed, zone) || seen.Has(zone) {
-			return nil, fmt.Errorf("unknown or duplicate zone %q", zone)
+			return nil, fmt.Errorf("unknown, unavailable or duplicate zone %q", zone)
 		}
 		seen.Insert(zone)
 	}

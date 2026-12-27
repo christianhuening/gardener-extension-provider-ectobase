@@ -4,12 +4,15 @@ package cloud_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -139,5 +142,44 @@ func TestInstanceLifecycleDistinguishesAbsenceFromForeign(t *testing.T) {
 	}
 	if exists, err := c.InstanceExists(ctx, n); err != nil || exists {
 		t.Fatal("expected confirmed absence")
+	}
+}
+
+type failingReader struct {
+	client.Reader
+	resource string
+	err      error
+}
+
+func (r failingReader) Get(ctx context.Context, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
+	_, lease := object.(*evpn.NetworkLease)
+	if lease == (r.resource == "lease") {
+		return r.err
+	}
+	return r.Reader.Get(ctx, key, object, opts...)
+}
+
+func TestNodeLookupSeparatesAccessFailuresFromPendingLeases(t *testing.T) {
+	central, vm, _ := tenant(t)
+	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: vm.Name}}
+	gr := evpn.GroupVersion.WithResource("networkleases").GroupResource()
+	for _, tc := range []struct {
+		resource, want string
+		err            error
+	}{
+		{"lease", "waiting", apierrors.NewNotFound(gr, "sensitive")},
+		{"lease", "unauthorized", apierrors.NewUnauthorized("sensitive")},
+		{"machine", "unauthorized", apierrors.NewUnauthorized("sensitive")},
+		{"lease", "forbidden", apierrors.NewForbidden(gr, "lease", errors.New("sensitive"))},
+		{"machine", "forbidden", apierrors.NewForbidden(gr, "machine", errors.New("sensitive"))},
+		{"lease", "cannot read", errors.New("sensitive")},
+	} {
+		t.Run(tc.resource+" "+tc.want, func(t *testing.T) {
+			reader := failingReader{Reader: central, resource: tc.resource, err: tc.err}
+			meta, err := cloud.New(reader, "shoot-a", network).InstanceMetadata(t.Context(), node)
+			if meta != nil || err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "sensitive") {
+				t.Fatalf("want safe %q diagnostic, got %v", tc.want, err)
+			}
+		})
 	}
 }
