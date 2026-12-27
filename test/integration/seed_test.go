@@ -34,7 +34,15 @@ func TestSeed(t *testing.T) {
 	}
 	dir := filepath.Join(os.Getenv("GARDENER_DIR"), "example", "seed-crds")
 	paths := []string{filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networks.yaml"), filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networkleases.yaml")}
-	for _, crd := range []string{"extensions.gardener.cloud_clusters", "extensions.gardener.cloud_infrastructures", "extensions.gardener.cloud_controlplanes", "extensions.gardener.cloud_workers", "extensions.gardener.cloud_operatingsystemconfigs", "resources.gardener.cloud_managedresources", "machine.sapcloud.io_machineclasses", "machine.sapcloud.io_machines", "machine.sapcloud.io_machinesets", "machine.sapcloud.io_machinedeployments", "autoscaling.k8s.io_verticalpodautoscalers"} {
+	// ShootState captures references from all seed extension kinds.
+	for _, crd := range []string{
+		"extensions.gardener.cloud_clusters", "extensions.gardener.cloud_infrastructures", "extensions.gardener.cloud_controlplanes",
+		"extensions.gardener.cloud_workers", "extensions.gardener.cloud_operatingsystemconfigs", "extensions.gardener.cloud_backupentries",
+		"extensions.gardener.cloud_containerruntimes", "extensions.gardener.cloud_dnsrecords", "extensions.gardener.cloud_extensions",
+		"extensions.gardener.cloud_networks", "extensions.gardener.cloud_selfhostedshootexposures", "resources.gardener.cloud_managedresources",
+		"machine.sapcloud.io_machineclasses", "machine.sapcloud.io_machines", "machine.sapcloud.io_machinesets",
+		"machine.sapcloud.io_machinedeployments", "autoscaling.k8s.io_verticalpodautoscalers",
+	} {
 		paths = append(paths, filepath.Join(dir, "10-crd-"+crd+".yaml"))
 	}
 	testEnv := &envtest.Environment{CRDs: []*apiext.CustomResourceDefinition{machineFixture()}, CRDDirectoryPaths: paths, ErrorIfCRDPathMissing: true}

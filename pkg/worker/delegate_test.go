@@ -17,6 +17,7 @@ import (
 	machine "github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
 	mcm "github.com/gardener/machine-controller-manager/pkg/util/provider/driver"
 	"github.com/go-logr/logr"
+	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,7 +37,7 @@ const namespace = "shoot--demo--test"
 func fixture(t *testing.T) (client.Client, *ext.Worker, *controller.Cluster) {
 	t.Helper()
 	scheme := runtime.NewScheme()
-	for _, register := range []func(*runtime.Scheme) error{core.AddToScheme, ext.AddToScheme, machine.AddToScheme} {
+	for _, register := range []func(*runtime.Scheme) error{core.AddToScheme, apps.AddToScheme, ext.AddToScheme, machine.AddToScheme} {
 		if err := register(scheme); err != nil {
 			t.Fatal(err)
 		}
@@ -283,26 +284,7 @@ func TestRestoreImagesFromGardenletState(t *testing.T) {
 	if err = d.UpdateMachineImagesStatus(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(w.Status.Resources) != 1 || w.Status.State != nil {
-		t.Fatal("expected a reference to image metadata without occupying Gardener machine state")
-	}
-	ref := w.Status.Resources[0].ResourceRef
-	if ref.Kind != "ConfigMap" || ref.APIVersion != "v1" {
-		t.Fatalf("unexpected resource %+v", ref)
-	}
-	data := &core.ConfigMap{}
-	if err := source.Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, data); err != nil {
-		t.Fatal(err)
-	}
-	data.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}
-	raw, err := json.Marshal(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapshot := &garden.ShootState{Spec: garden.ShootStateSpec{
-		Extensions: []garden.ExtensionResourceState{{Kind: "Worker", Name: &w.Name, Resources: w.Status.Resources}},
-		Resources:  []garden.ResourceData{{CrossVersionObjectReference: ref, Data: runtime.RawExtension{Raw: raw}}},
-	}}
+	snapshot := workerSnapshot(t, source, w)
 	target, fresh, cluster := fixture(t)
 	if err := extensions.RestoreExtensionObjectState(ctx, target, snapshot, fresh, "Worker"); err != nil {
 		t.Fatal(err)
@@ -420,4 +402,29 @@ func TestUnavailableZoneTypes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func workerSnapshot(t *testing.T, source client.Client, w *ext.Worker) *garden.ShootState {
+	t.Helper()
+	ctx := t.Context()
+	if len(w.Status.Resources) != 1 || w.Status.State != nil {
+		t.Fatal("expected a reference to image metadata without occupying Gardener machine state")
+	}
+	ref := w.Status.Resources[0].ResourceRef
+	if ref.Kind != "ConfigMap" || ref.APIVersion != "v1" {
+		t.Fatalf("unexpected resource %+v", ref)
+	}
+	data := &core.ConfigMap{}
+	if err := source.Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, data); err != nil {
+		t.Fatal(err)
+	}
+	data.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &garden.ShootState{Spec: garden.ShootStateSpec{
+		Extensions: []garden.ExtensionResourceState{{Kind: "Worker", Name: &w.Name, Resources: w.Status.Resources}},
+		Resources:  []garden.ResourceData{{CrossVersionObjectReference: ref, Data: runtime.RawExtension{Raw: raw}}},
+	}}
 }

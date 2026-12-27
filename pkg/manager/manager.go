@@ -108,7 +108,7 @@ func (o Options) register(ctx context.Context, mgr manager.Manager) error {
 		return err
 	}
 	if err := workers.Add(ctx, mgr, workers.AddArgs{Type: provider.Type, ExtensionClasses: classes, Predicates: workers.DefaultPredicates(ctx, mgr, false),
-		Actuator: worker.Actuator{Seed: seed, Reader: mgr.GetAPIReader(), Actuator: genericactuator.NewActuator(mgr, garden, worker.Factory{Seed: seed}, nil)}}); err != nil {
+		Actuator: worker.Actuator{Seed: seed, Reader: mgr.GetAPIReader(), Actuator: genericactuator.NewActuator(mgr, garden, worker.Factory{Seed: seed, Reader: mgr.GetAPIReader()}, nil)}}); err != nil {
 		return err
 	}
 	if err := heartbeat.Add(mgr, heartbeat.AddArgs{ExtensionName: admission.Name, Namespace: o.Namespace, RenewIntervalSeconds: 30, Clock: clock.RealClock{}}); err != nil {

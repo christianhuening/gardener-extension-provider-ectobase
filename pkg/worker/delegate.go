@@ -5,6 +5,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -19,6 +20,7 @@ import (
 	ext "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	machine "github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
 	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -30,11 +32,15 @@ import (
 	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
-type Factory struct{ Seed client.Client }
+type Factory struct {
+	Seed   client.Client
+	Reader client.Reader
+}
 
 type delegate struct {
 	deleting bool
 	seed     client.Client
+	reader   client.Reader
 	worker   *ext.Worker
 	cluster  *controller.Cluster
 	plan     *plan
@@ -42,19 +48,26 @@ type delegate struct {
 
 type plan struct {
 	deployments worker.MachineDeployments
-	classes     []*machine.MachineClass
-	secrets     []*core.Secret
+	classes     map[string]binding
 	images      []apis.Image
 }
 
 // Resolve images and credentials lazily so removing a pool or profile never blocks deletion.
 func (f Factory) WorkerDelegate(_ context.Context, w *ext.Worker, c *controller.Cluster) (genericactuator.WorkerDelegate, error) {
-	return &delegate{seed: f.Seed, worker: w, cluster: c}, nil
+	if f.Reader == nil {
+		f.Reader = f.Seed
+	}
+	return &delegate{seed: f.Seed, reader: f.Reader, worker: w, cluster: c}, nil
 }
 
 func (d *delegate) GenerateMachineDeployments(ctx context.Context) (worker.MachineDeployments, error) {
 	if err := d.prepare(ctx); err != nil {
 		return nil, err
+	}
+	if last := d.worker.Status.LastOperation; last != nil && last.Type == garden.LastOperationTypeRestore && d.worker.Status.State != nil {
+		if err := d.checkRestoredDeployments(); err != nil {
+			return nil, err
+		}
 	}
 	return d.plan.deployments, nil
 }
@@ -77,7 +90,7 @@ func (d *delegate) prepare(ctx context.Context) error {
 	if err := d.validateCredentials(ctx, infra); err != nil {
 		return err
 	}
-	p := &plan{}
+	p := &plan{classes: make(map[string]binding)}
 	for _, pool := range d.worker.Spec.Pools {
 		if err := d.addPool(ctx, p, pool, cfg, infra); err != nil {
 			return fmt.Errorf("pool %q: %w", pool.Name, err)
@@ -147,15 +160,10 @@ func (d *delegate) addPool(ctx context.Context, p *plan, pool ext.WorkerPool, cf
 		}
 		name := fmt.Sprintf("%s-%s-z%d", d.cluster.Shoot.Status.TechnicalID, pool.Name, i+1)
 		className := name + "-" + hash
-		p.secrets = append(p.secrets, &core.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: className, Namespace: d.worker.Namespace, Labels: map[string]string{constants.GardenerPurpose: constants.GardenPurposeMachineClass, provider.ClusterLabel: spec.ClusterID}},
-			Type:       core.SecretTypeOpaque, Data: map[string][]byte{"userData": data},
-		})
-		p.classes = append(p.classes, &machine.MachineClass{
-			ObjectMeta: metav1.ObjectMeta{Name: className, Namespace: d.worker.Namespace},
-			Provider:   provider.Type, ProviderSpec: *raw, NodeTemplate: nodeTemplate(pool, mt, spec, arch),
-			SecretRef: &core.SecretReference{Name: className, Namespace: d.worker.Namespace}, CredentialsSecretRef: &d.worker.Spec.SecretRef,
-		})
+		p.classes[className] = binding{
+			definition: classDefinition{Spec: spec, Template: nodeTemplate(pool, mt, spec, arch)},
+			userData:   data,
+		}
 		p.deployments = append(p.deployments, deployment(pool, name, className, int32(i)))
 	}
 	return nil
@@ -210,37 +218,68 @@ func (d *delegate) DeployMachineClasses(ctx context.Context) error {
 	if err := d.prepare(ctx); err != nil {
 		return err
 	}
-	for _, desired := range d.plan.secrets {
-		secret := desired.DeepCopy()
-		if _, err := controllerutil.CreateOrPatch(ctx, d.seed, secret, func() error {
-			if secret.ResourceVersion != "" && secret.Labels[constants.GardenerPurpose] != constants.GardenPurposeMachineClass {
-				return fmt.Errorf("foreign Secret %s", secret.Name)
-			}
-			secret.Labels = desired.Labels
-			secret.Type = desired.Type
-			secret.Data = desired.Data
-			return nil
-		}); err != nil {
-			return err
+	classes, err := d.classesForDeployment(ctx)
+	if err != nil {
+		return err
+	}
+	// Check the uncached target before creating any OS Secrets. A collision
+	// can otherwise make the payload available under a foreign class name.
+	existing := &machine.MachineClassList{}
+	if err := d.reader.List(ctx, existing, client.InNamespace(d.worker.Namespace)); err != nil {
+		return err
+	}
+	for i := range existing.Items {
+		class := &existing.Items[i]
+		if b, ok := classes[class.Name]; ok && !b.matches(class) {
+			return fmt.Errorf("incompatible MachineClass %s", class.Name)
 		}
 	}
-	for _, desired := range d.plan.classes {
-		class := desired.DeepCopy()
-		if _, err := controllerutil.CreateOrPatch(ctx, d.seed, class, func() error {
-			if class.ResourceVersion != "" && class.Provider != provider.Type {
-				return fmt.Errorf("foreign MachineClass %s", class.Name)
-			}
-			class.Provider = desired.Provider
-			class.ProviderSpec = desired.ProviderSpec
-			class.NodeTemplate = desired.NodeTemplate
-			class.SecretRef = desired.SecretRef
-			class.CredentialsSecretRef = desired.CredentialsSecretRef
-			return nil
-		}); err != nil {
+	for name, binding := range classes {
+		if err := d.deployClass(ctx, name, binding); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (b binding) matches(class *machine.MachineClass) bool {
+	var existing provider.Spec
+	return class.DeletionTimestamp == nil && class.Provider == provider.Type && json.Unmarshal(class.ProviderSpec.Raw, &existing) == nil && equality.Semantic.DeepEqual(existing, b.definition.Spec)
+}
+
+func (d *delegate) deployClass(ctx context.Context, name string, b binding) error {
+	meta := metav1.ObjectMeta{Name: name, Namespace: d.worker.Namespace}
+	secret := &core.Secret{ObjectMeta: meta}
+	spec := b.definition.Spec
+	if _, err := controllerutil.CreateOrPatch(ctx, d.seed, secret, func() error {
+		if secret.ResourceVersion != "" && (secret.Labels[constants.GardenerPurpose] != constants.GardenPurposeMachineClass || secret.Labels[provider.ClusterLabel] != spec.ClusterID) {
+			return fmt.Errorf("foreign Secret %s", name)
+		}
+		metav1.SetMetaDataLabel(&secret.ObjectMeta, constants.GardenerPurpose, constants.GardenPurposeMachineClass)
+		metav1.SetMetaDataLabel(&secret.ObjectMeta, provider.ClusterLabel, spec.ClusterID)
+		secret.Type = core.SecretTypeOpaque
+		secret.Data = map[string][]byte{"userData": b.userData}
+		return nil
+	}); err != nil {
+		return err
+	}
+	raw, err := apis.Encode(spec)
+	if err != nil {
+		return err
+	}
+	class := &machine.MachineClass{ObjectMeta: meta}
+	_, err = controllerutil.CreateOrPatch(ctx, d.seed, class, func() error {
+		if class.ResourceVersion != "" && !b.matches(class) {
+			return fmt.Errorf("incompatible MachineClass %s", name)
+		}
+		class.Provider = provider.Type
+		class.ProviderSpec = *raw
+		class.NodeTemplate = b.definition.Template
+		class.SecretRef = &core.SecretReference{Name: name, Namespace: d.worker.Namespace}
+		class.CredentialsSecretRef = &d.worker.Spec.SecretRef
+		return nil
+	})
+	return err
 }
 
 func (*delegate) PreReconcileHook(context.Context) error  { return nil }

@@ -75,7 +75,7 @@ func testReconciliation(t *testing.T, c client.Client, config, restricted *rest.
 		t.Fatalf("control plane not reconciled: %v, operation %+v, error %+v", err, cp.Status.LastOperation, cp.Status.LastError)
 	}
 	testMCMPermissions(t, c, restricted)
-	testWorker(t, c, shoot, profile, i)
+	testWorker(t, c, restricted, shoot, profile, i)
 	testCloudNode(t, c, config, n, i)
 	if err := c.Delete(ctx, i); err != nil {
 		t.Fatal(err)

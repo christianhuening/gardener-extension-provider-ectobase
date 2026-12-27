@@ -43,12 +43,9 @@ func (d *delegate) resolveImage(ctx context.Context, images []apis.Image, reques
 	}
 	raw := d.worker.Status.ProviderStatus
 	if raw == nil && slices.Contains(d.worker.Status.Resources, imageResource()) {
-		cm := &core.ConfigMap{}
-		if err := d.seed.Get(ctx, d.imageKey(), cm); err != nil {
+		cm, err := d.readSnapshot(ctx)
+		if err != nil {
 			return apis.Image{}, err
-		}
-		if cm.Labels[provider.ClusterLabel] != string(d.cluster.Shoot.UID) {
-			return apis.Image{}, fmt.Errorf("image mapping belongs to another Shoot")
 		}
 		raw = &runtime.RawExtension{Raw: []byte(cm.Data["images.json"])}
 	}
@@ -72,8 +69,11 @@ func (d *delegate) UpdateMachineImagesStatus(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Gardener reserves Worker.status.state for its machine snapshot. The
-	// referenced ConfigMap lets the gardenlet transfer only the disk mappings.
+	// Gardener reserves Worker.status.state for its machine snapshot.
+	classes, err := d.snapshotClasses(ctx)
+	if err != nil {
+		return err
+	}
 	key := d.imageKey()
 	cm := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
 	if _, err := controllerutil.CreateOrPatch(ctx, d.seed, cm, func() error {
@@ -82,7 +82,7 @@ func (d *delegate) UpdateMachineImagesStatus(ctx context.Context) error {
 			return fmt.Errorf("foreign image mapping %s", key.Name)
 		}
 		metav1.SetMetaDataLabel(&cm.ObjectMeta, provider.ClusterLabel, id)
-		cm.Data = map[string]string{"images.json": string(raw.Raw)}
+		cm.Data = map[string]string{"images.json": string(raw.Raw), "classes.json": classes}
 		return nil
 	}); err != nil {
 		return err

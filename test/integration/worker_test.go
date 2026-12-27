@@ -22,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/yaml"
@@ -55,7 +56,7 @@ func exampleCluster(t *testing.T) (*ext.Cluster, *garden.Shoot, *garden.CloudPro
 	return &ext.Cluster{ObjectMeta: metav1.ObjectMeta{Name: shootNS}, Spec: ext.ClusterSpec{Shoot: raw(&shoot), CloudProfile: raw(&profile)}}, &shoot, &profile
 }
 
-func testWorker(t *testing.T, c client.Client, shoot *garden.Shoot, profile *garden.CloudProfile, infra *ext.Infrastructure) {
+func testWorker(t *testing.T, c client.Client, restricted *rest.Config, shoot *garden.Shoot, profile *garden.CloudProfile, infra *ext.Infrastructure) {
 	t.Helper()
 	ctx := t.Context()
 	secret := &core.Secret{ObjectMeta: metav1.ObjectMeta{Name: "os-data", Namespace: shootNS}, Data: map[string][]byte{ext.OperatingSystemConfigSecretDataKey: []byte("#cloud-config\n# <<MACHINE_NAME>>")}}
@@ -117,6 +118,9 @@ func testWorker(t *testing.T, c client.Client, shoot *garden.Shoot, profile *gar
 	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: class.CredentialsSecretRef.Name}, credentials); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("migration", func(t *testing.T) {
+		testMigration(t, c, restricted, shoot, profile, w, deployment, credentials)
+	})
 	const finalizer = "machine.sapcloud.io/machine-controller"
 	controllerutil.AddFinalizer(credentials, finalizer)
 	if err := c.Update(ctx, credentials); err != nil {
