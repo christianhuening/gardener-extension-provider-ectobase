@@ -1,0 +1,65 @@
+# Operating an Ectobase Shoot
+
+## Preflight
+
+Use a non-production seed and a dedicated tenant. Start with one worker in one zone.
+
+1. Choose a seed that can reach central and a private registry. Label the seed `ectobase.dev/routed=true` after verifying reachability. Deploy a matching operating system extension and [Calico extension](https://github.com/gardener/gardener-extension-networking-calico/blob/master/example/20-network.yaml) or another encapsulating CNI. Arrange DNS, ingress and backups separately.
+2. On central, create a tenant namespace. Match the names of the compute MachineClass and storage VolumeClass to the profile. CPU, GPU and memory must reflect that MachineClass. The VolumeClass must support persistent OCI imports, the full virtual size of the OS disk and the 2 MiB config disk. Check storage and network availability in every chosen cell.
+3. Label cells with the profile’s selectors. Use distinct, nonoverlapping zones. The worker’s region and zone labels feed Kubernetes scheduling. Changing a selector or resolved disk image rolls the corresponding pool.
+4. Provide a **routed IPv4** EVPN Network with DHCP, gateway, DNS and egress to the Shoot API server, VPN and image registries. Check from a VM. EVPN alone supplies an isolated L2 segment with source filtering. Configure CNI encapsulation and subtract its overhead from the actual network MTU in `Infrastructure.status.providerStatus.mtu`. Keep node, pod and service CIDRs disjoint.
+5. The UEFI guest must support virtio, systemd, containerd, the node agent and the chosen user-data format. Test the actual image with an OpenStack `config-2` volume before deploying a Shoot. Configure cloud-init to prefer ConfigDrive before NoCloud, or build an OpenStack Ignition image that also sets the hostname from metadata. The hypervisor may expose a separate empty `cidata` disk. The guest’s node name must equal the MCM Machine name.
+6. Reserve a private, TLS-only bootstrap repository per Shoot. Grant a single writer pull, push and manifest delete. Deny anonymous reads, including direct blob access, and enable garbage collection. Keep manifests until VM deletion. Restrict pull access in central to the volume provider. The temporary ISO staging volume in the sidecar is memory-backed. Imported disks still contain sensitive bootstrap credentials.
+
+## Access boundaries
+
+Use the machine provider’s [central role](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/blob/feat/ectobase-provider/example/central-rbac.yaml) and [the extension’s additional roles](../example/central-rbac.yaml). Replace `tenant-a` consistently. For existing Networks the extension only needs `get`. For managed Networks add `create` and `delete`. Never let a tenant write NetworkLeases, grants or status. Store two separate registry pull Secrets in central if the OS disk and bootstrap disk both require credentials. Configure the volume provider’s `secretNamespaces` accordingly.
+
+In the garden project namespace, use your secret manager to populate [the template](../example/credentials.yaml). Keep live values out of Git and logs.
+
+| Secret data | Who uses it |
+| --- | --- |
+| `endpoint`, `namespace`, optional `caBundle` | Central HTTPS API origin, tenant namespace and PEM trust roots. Shared by the extension and the two controllers. |
+| `token` | The `gardener-machines` service account, including the network role. |
+| `nodeToken` | The `gardener-nodes` service account. Only `get` on tenant Machines and NetworkLeases. This is the only token projected from this Secret into the node controller. |
+| `bootstrapRepository`, `bootstrapUsername`, `bootstrapPassword`, optional `bootstrapCA` | MCM’s dedicated registry path without tag, writer credentials and optional PEM trust roots. |
+| `bootstrapPullSecret` | Name of the read-only central registry Secret for importing config drives. `pullSecret` under the profile’s image selects the OS image reader. |
+
+Only trusted operators should control endpoint, CA, registry, token and profile values. The controller initiates connections to these destinations from the seed. Use network policies to restrict egress. Leave `privateNetworks` disabled unless you need private addresses. Enabling it requests the seed’s private-network policy for the extension, MCM and cloud controller pods. Keep endpoint, tenant and registry path stable through deletion. Rotate tokens before expiry. Verify the synchronized Secret in the Shoot namespace after a credential rotation. Never add `userData` to it. MCM merges a separate OS Secret into the request.
+
+## Register and create
+
+1. Publish matching images and the Helm chart from reviewed revisions. Use [the Extension example](../example/extension.yaml) in the garden **runtime** cluster. Replace demonstration tags with actual versions and pin the OCI chart by digest. `injectGardenKubeconfig` enables Gardener’s ShootState fallback on restore. Restrict the extension to trusted seeds. The seed service account manages Secrets, Machine resources and ManagedResources across Shoot namespaces, and registers a mutating webhook.
+2. Apply [the CloudProfile](../example/cloudprofile.yaml) to the **virtual garden**. Replace Kubernetes and Garden Linux versions, class names, zone selectors, image references and pull Secret names. The image version is illustrative. Ensure it resolves to an OS extension and guest tested together. Use a digest when possible.
+3. After provisioning the Secret apply [the CredentialsBinding](../example/credentialsbinding.yaml), then [the Shoot](../example/shoot.yaml). Keep `AutoRollingUpdate`. Omit `controlPlaneConfig` and worker `providerConfig`. Check the first Node before enabling more workers.
+4. Inspect the seed. Check the extension heartbeat Lease and webhook configuration. In the Shoot namespace verify Infrastructure, ControlPlane, Worker, their LastOperation fields and the two control-plane ManagedResources. Confirm `machine-controller-manager-provider-ectobase` is present inside the MCM Deployment.
+
+```sh
+kubectl --context seed -n "$SHOOT_NAMESPACE" get infrastructures,controlplanes,workers,managedresources
+kubectl --context seed -n "$SHOOT_NAMESPACE" get machineclasses,machinedeployments,machines
+kubectl --context central -n "$TENANT" get networks.evpn.ectobase.dev,networkleases.evpn.ectobase.dev
+kubectl --context shoot get nodes -L topology.kubernetes.io/region,topology.kubernetes.io/zone
+```
+
+## Network ownership and capacity
+
+The example uses a pre-existing `blue` network which survives deletion. A managed network uses the following `infrastructureConfig.network` instead. Provide routing independently before expecting a worker to join.
+
+```yaml
+name: lab-workers
+class: evpn
+managed: true
+cidr: 10.12.0.0/24
+mtu: 1450
+```
+
+After initial reconciliation, preserve namespace, network name, class and ownership mode. The controller records the Network UID and refuses to replace or delete a successor. Managed networks carry the Shoot UID and are deleted after workers release their leases. Force deletion can leave resources. Inspect ownership before manual cleanup.
+
+Explicit worker zones restrict placement. An omitted list selects the region’s zones. Minimum and maximum replicas are split across them. Each deployment needs a positive rollout budget. If splitting leaves a zone with both limits at zero, it gets one surge replica or one unavailable replica if surge is forbidden. Size quotas for parallel zonal rollouts. Gardener records active images in Worker status to support restoration after profile pruning.
+
+## Acceptance and recovery
+
+- A Ready worker must have `ectobase://<tenant>/<machine>/<original-seed-uid>`, the correct instance type and topology, the IP in `<central-uid>.net0.<network>` and no `node.cloudprovider.kubernetes.io/uninitialized` taint. The controller checks the lease against the central Machine UID and Network owner. Resolve identity conflicts before retrying.
+- For a VM without a Node, check the guest console, selected datasource, hostname, clock, MTU, DNS, registry and VPN reachability. Do not copy bootstrap data into an issue. If a bootstrap token expired, replace the Machine. Repeated creates retain the original disk.
+- Test scale-out and cross-host pod traffic, replacement after an image change, hibernation, wake-up and seed migration. During migration the Shoot RBAC and tenant resources should survive. Restore should preserve provider IDs.
+- Delete the Shoot with both providers still installed. Wait for Machine deletion, both Volume releases, registry manifest deletion and managed Network cleanup. Confirm existing networks and unrelated VMs remain. Inspect leftover labels and private tags after any forced cleanup. Unregister the extension only when no Shoot depends on it.

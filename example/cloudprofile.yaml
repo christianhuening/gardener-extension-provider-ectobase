@@ -1,0 +1,52 @@
+apiVersion: core.gardener.cloud/v1beta1
+kind: CloudProfile
+metadata:
+  name: ectobase-lab
+spec:
+  type: ectobase
+  seedSelector:
+    providerTypes: ["*"]
+    matchLabels:
+      ectobase.dev/routed: "true"
+  kubernetes:
+    versions:
+    - version: 1.37.0
+  machineImages:
+  - name: gardenlinux
+    versions:
+    - version: 1.0.0
+      architectures: [amd64]
+  machineTypes:
+  - name: small
+    cpu: "2"
+    gpu: "0"
+    memory: 4Gi
+    architecture: amd64
+    usable: true
+  volumeTypes:
+  - name: ceph
+    class: standard
+    usable: true
+  regions:
+  - name: lab
+    zones:
+    - name: lab-a
+    - name: lab-b
+  providerConfig:
+    apiVersion: ectobase.provider.extensions.gardener.cloud/v1alpha1
+    kind: CloudProfileConfig
+    images:
+    - name: gardenlinux
+      version: 1.0.0
+      architecture: amd64
+      reference: registry.example.org/guest/gardenlinux:1.0.0
+      pullSecret: guest-reader
+    zones:
+    - region: lab
+      name: lab-a
+      cellSelector:
+        topology.kubernetes.io/zone: lab-a
+    - region: lab
+      name: lab-b
+      cellSelector:
+        topology.kubernetes.io/zone: lab-b

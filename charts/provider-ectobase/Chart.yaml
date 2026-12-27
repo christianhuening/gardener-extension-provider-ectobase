@@ -1,0 +1,6 @@
+apiVersion: v2
+name: provider-ectobase
+description: Gardener seed controllers and admission webhook for hosted Ectobase Shoots
+type: application
+version: 0.1.0-dev
+appVersion: dev

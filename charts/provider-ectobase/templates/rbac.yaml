@@ -1,0 +1,83 @@
+{{- $name := "gardener-extension-provider-ectobase" -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+rules:
+- apiGroups: ["coordination.k8s.io"]
+  resources: [leases]
+  verbs: [create, get, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+subjects:
+- kind: ServiceAccount
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+rules:
+- apiGroups: [extensions.gardener.cloud]
+  resources: [clusters]
+  verbs: [get, list, watch]
+- apiGroups: [extensions.gardener.cloud]
+  resources: [controlplanes, controlplanes/status, infrastructures, infrastructures/status, workers, workers/status]
+  verbs: [get, list, watch, patch, update]
+- apiGroups: [resources.gardener.cloud]
+  resources: [managedresources]
+  verbs: [create, get, list, watch, patch, update, delete]
+- apiGroups: ["coordination.k8s.io"]
+  resources: [leases]
+  verbs: [list, watch]
+- apiGroups: [""]
+  resources: [namespaces]
+  verbs: [get, list, watch]
+- apiGroups: [""]
+  resources: [events]
+  verbs: [create, patch, update]
+- apiGroups: [""]
+  resources: [secrets]
+  verbs: [create, get, list, watch, patch, update, delete, deletecollection]
+- apiGroups: [apps]
+  resources: [deployments]
+  verbs: [get, list, watch]
+- apiGroups: [admissionregistration.k8s.io]
+  resources: [mutatingwebhookconfigurations]
+  verbs: [create, get, list, watch]
+- apiGroups: [admissionregistration.k8s.io]
+  resources: [mutatingwebhookconfigurations]
+  resourceNames: [{{ $name }}]
+  verbs: [update, patch]
+- apiGroups: [machine.sapcloud.io]
+  resources: [machineclasses, machinedeployments, machines, machinesets]
+  verbs: [create, get, list, watch, patch, update, delete, deletecollection]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+subjects:
+- kind: ServiceAccount
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
