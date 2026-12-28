@@ -74,11 +74,7 @@ func (c tenant) checkManagedNetwork(ctx context.Context, t *testing.T, seed clie
 		!slices.Equal(infra.NodesCIDRs(), []string{network.CIDR}) || n.Labels[provider.ClusterLabel] != string(shoot.UID) {
 		t.Fatal("managed Network, VNI, MTU and Gardener status mismatch")
 	}
-	claim := &evpn.NetworkVNIClaim{}
-	must(t, c.api.Get(ctx, client.ObjectKey{Name: evpn.VNIClaimName(n.Status.VNI)}, claim))
-	if !claim.Holds(n) {
-		t.Fatal("managed Network does not own its VNI")
-	}
+	claim := c.checkVNI(ctx, t, n)
 	must(t, infra.Destroy(ctx))
 	must(t, infra.WaitCleanup(ctx))
 	requireAbsent(ctx, t, c.api, key, &evpn.Network{})

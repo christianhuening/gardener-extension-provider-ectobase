@@ -170,7 +170,10 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous *activ
 	registration := p.registerNode(vm)
 	central.checkAllocation(ctx, t, vm, registration.lease)
 	if previous != nil {
-		central.checkSurge(ctx, t, *previous, registration.lease)
+		central.checkRetainedAllocation(ctx, t, *previous)
+		if previous.lease.Spec.IP == registration.lease.Spec.IP || previous.lease.Spec.MAC == registration.lease.Spec.MAC {
+			t.Fatal("expected distinct addresses throughout the surge")
+		}
 	}
 	node := registration.node
 	template := class.NodeTemplate
@@ -281,6 +284,7 @@ func (p workerPool) rollImage(ctx context.Context, t *testing.T, previous active
 		t.Fatal("Central did not provision the updated root image")
 	}
 	p.checkReleased(ctx, t, previous)
+	p.central.checkRetainedAllocation(ctx, t, next)
 	p.checkClassRemoved(ctx, t, previous)
 	t.Log("Updated the root image and removed the superseded worker, class and OS data")
 	return next

@@ -25,13 +25,13 @@ func (c tenant) checkAllocation(ctx context.Context, t *testing.T, vm *compute.M
 	if len(lease.Spec.Grants) != 1 || lease.Spec.MachineID != string(vm.UID) || lease.Spec.Machine != vm.Name || lease.Spec.Network != n.Name || lease.Spec.Interface != "net0" {
 		t.Fatal("EVPN lease must belong to this VM and reference the Central attachment grant")
 	}
-	grants := &runtimeapi.NetworkAttachmentList{}
-	must(t, c.api.List(ctx, grants, client.InNamespace(n.Namespace), client.MatchingLabels{runtimeapi.LabelMachineUID: string(vm.UID)}))
+	grants, err := c.grants(ctx, lease)
+	must(t, err)
 	if len(grants.Items) != 1 {
 		t.Fatalf("expected one network attachment, got %d", len(grants.Items))
 	}
 	grant := &grants.Items[0]
-	if string(grant.UID) != lease.Spec.Grants[0] || grant.Spec.PluginName() != evpn.Group || grant.Spec.Interface != "net0" ||
+	if grant.DeletionTimestamp != nil || string(grant.UID) != lease.Spec.Grants[0] || grant.Spec.PluginName() != evpn.Group || grant.Spec.Interface != "net0" ||
 		grant.Status.Phase != runtimeapi.GrantPhaseReady || !meta.IsStatusConditionTrue(grant.Status.Conditions, runtimeapi.ConditionDelegated) {
 		t.Fatal("lease does not match an active EVPN grant")
 	}
@@ -43,29 +43,38 @@ func (c tenant) checkAllocation(ctx context.Context, t *testing.T, vm *compute.M
 		subnet.Masked().String() != n.Spec.CIDR || resolved.MAC != lease.Spec.MAC || resolved.IP != lease.Spec.IP {
 		t.Fatal("delegated network context does not match the ready Network and its lease")
 	}
-	for kind, address := range addresses(lease) {
+	for _, key := range addressClaims(lease) {
 		claim := &evpn.NetworkAddressClaim{}
-		must(t, c.api.Get(ctx, client.ObjectKey{Namespace: n.Namespace, Name: evpn.ClaimName(n.Name, kind, address)}, claim))
-		if !claim.Holds(string(vm.UID), "net0") || claim.Annotations[evpn.AnnotationLease] != string(lease.UID) {
+		must(t, c.api.Get(ctx, key, claim))
+		if claim.DeletionTimestamp != nil || !claim.Holds(string(vm.UID), "net0") || claim.Annotations[evpn.AnnotationLease] != string(lease.UID) {
 			t.Fatal("address claim missing the allocated lease identity")
 		}
 	}
 }
 
-// Read both allocations before marking the new Node Ready. MCM may start
-// deleting the previous Machine as soon as the replacement is healthy.
-func (c tenant) checkSurge(ctx context.Context, t *testing.T, previous activeWorker, next *evpn.NetworkLease) {
+// The previous allocation must survive until the replacement is healthy.
+// The new allocation must then survive cleanup of the previous Machine.
+func (c tenant) checkRetainedAllocation(ctx context.Context, t *testing.T, worker activeWorker) {
 	t.Helper()
-	old := &evpn.NetworkLease{}
-	must(t, c.api.Get(ctx, client.ObjectKeyFromObject(previous.lease), old))
-	if old.UID != previous.lease.UID || old.DeletionTimestamp != nil || old.Spec.IP == next.Spec.IP || old.Spec.MAC == next.Spec.MAC {
-		t.Fatal("expected two distinct live leases throughout the surge")
+	lease := &evpn.NetworkLease{}
+	must(t, c.api.Get(ctx, client.ObjectKeyFromObject(worker.lease), lease))
+	if lease.UID != worker.lease.UID || lease.DeletionTimestamp != nil || lease.Spec.IP != worker.lease.Spec.IP || lease.Spec.MAC != worker.lease.Spec.MAC {
+		t.Fatal("live worker lost its EVPN lease or addresses")
 	}
-	c.checkAllocation(ctx, t, previous.vm, old)
+	c.checkAllocation(ctx, t, worker.vm, lease)
 }
 
-func addresses(lease *evpn.NetworkLease) map[evpn.AddressKind]string {
-	return map[evpn.AddressKind]string{evpn.AddressIP: lease.Spec.IP, evpn.AddressMAC: lease.Spec.MAC}
+func (c tenant) grants(ctx context.Context, lease *evpn.NetworkLease) (*runtimeapi.NetworkAttachmentList, error) {
+	list := &runtimeapi.NetworkAttachmentList{}
+	err := c.api.List(ctx, list, client.InNamespace(lease.Namespace), client.MatchingLabels{runtimeapi.LabelMachineUID: lease.Spec.MachineID})
+	return list, err
+}
+
+func addressClaims(lease *evpn.NetworkLease) []client.ObjectKey {
+	key := func(kind evpn.AddressKind, addr string) client.ObjectKey {
+		return client.ObjectKey{Namespace: lease.Namespace, Name: evpn.ClaimName(lease.Spec.Network, kind, addr)}
+	}
+	return []client.ObjectKey{key(evpn.AddressIP, lease.Spec.IP), key(evpn.AddressMAC, lease.Spec.MAC)}
 }
 
 func (c tenant) checkAllocationReleased(ctx context.Context, t *testing.T, lease *evpn.NetworkLease) {
@@ -76,14 +85,13 @@ func (c tenant) checkAllocationReleased(ctx context.Context, t *testing.T, lease
 		if err := c.api.Get(ctx, client.ObjectKeyFromObject(lease), &evpn.NetworkLease{}); !apierrors.IsNotFound(err) {
 			return false, err
 		}
-		for kind, address := range addresses(lease) {
-			key := client.ObjectKey{Namespace: lease.Namespace, Name: evpn.ClaimName(lease.Spec.Network, kind, address)}
+		for _, key := range addressClaims(lease) {
 			if err := c.api.Get(ctx, key, &evpn.NetworkAddressClaim{}); !apierrors.IsNotFound(err) {
 				return false, err
 			}
 		}
-		grants := &runtimeapi.NetworkAttachmentList{}
-		if err := c.api.List(ctx, grants, client.InNamespace(lease.Namespace), client.MatchingLabels{runtimeapi.LabelMachineUID: lease.Spec.MachineID}); err != nil {
+		grants, err := c.grants(ctx, lease)
+		if err != nil {
 			return false, err
 		}
 		return len(grants.Items) == 0, nil
@@ -91,9 +99,15 @@ func (c tenant) checkAllocationReleased(ctx context.Context, t *testing.T, lease
 	if err != nil {
 		t.Fatalf("waiting for EVPN lease, claims and grant release for %s: %v", lease.Name, err)
 	}
+	c.checkVNI(ctx, t, c.network)
+}
+
+func (c tenant) checkVNI(ctx context.Context, t *testing.T, n *evpn.Network) *evpn.NetworkVNIClaim {
+	t.Helper()
 	vni := &evpn.NetworkVNIClaim{}
-	must(t, c.api.Get(ctx, client.ObjectKey{Name: evpn.VNIClaimName(c.network.Status.VNI)}, vni))
-	if !vni.Holds(c.network) || vni.DeletionTimestamp != nil {
-		t.Fatal("tenant Network lost its VNI")
+	must(t, c.api.Get(ctx, client.ObjectKey{Name: evpn.VNIClaimName(n.Status.VNI)}, vni))
+	if !vni.Holds(n) || vni.DeletionTimestamp != nil || vni.Spec.VNI != n.Status.VNI || vni.Spec.Network.Name != n.Name || vni.Spec.Network.Namespace != n.Namespace {
+		t.Fatalf("Network %s lost its VNI", n.Name)
 	}
+	return vni
 }

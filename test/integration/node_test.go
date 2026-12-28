@@ -12,6 +12,7 @@ import (
 	"time"
 
 	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
+	evpncontroller "github.com/ectobase/ectobase-provider-evpn/pkg/controller"
 	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	ext "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	auth "k8s.io/api/authentication/v1"
@@ -81,7 +82,7 @@ func testCloudNode(t *testing.T, seed client.Client, admin *rest.Config, n *evpn
 		Spec: compute.MachineSpec{MachineClassRef: compute.LocalObjectReference{Name: "small"}, Interfaces: []compute.MachineInterface{{Name: "net0", Attachment: compute.NetworkAttachmentSource{ClassName: "evpn", Ref: &compute.TypedObjectReference{APIGroup: evpn.GroupVersion.Group, Kind: "Network", Name: n.Name}}}}}}
 	create(vm)
 	// The seed-only test has no Central network controller.
-	create(&evpn.NetworkLease{ObjectMeta: metav1.ObjectMeta{Namespace: n.Namespace, Name: string(vm.UID) + ".net0." + n.Name, OwnerReferences: []metav1.OwnerReference{{APIVersion: evpn.GroupVersion.String(), Kind: "Network", Name: n.Name, UID: n.UID}}},
+	create(&evpn.NetworkLease{ObjectMeta: metav1.ObjectMeta{Namespace: n.Namespace, Name: evpncontroller.LeaseName(string(vm.UID), "net0", n.Name), OwnerReferences: []metav1.OwnerReference{{APIVersion: evpn.GroupVersion.String(), Kind: "Network", Name: n.Name, UID: n.UID}}},
 		Spec: evpn.NetworkLeaseSpec{IP: "10.12.0.9", MAC: "02:11:33:44:55:66", Machine: vm.Name, MachineID: string(vm.UID), Network: n.Name, Interface: "net0"}})
 	initializeNode(t, seed, shoot, central, n, vm, infra)
 }
@@ -96,7 +97,7 @@ func initializeNode(t *testing.T, target client.Client, shoot kubernetes.Interfa
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	lease := &evpn.NetworkLease{}
-	must(t, central.Get(ctx, client.ObjectKey{Namespace: n.Namespace, Name: string(vm.UID) + ".net0." + n.Name}, lease))
+	must(t, central.Get(ctx, client.ObjectKey{Namespace: n.Namespace, Name: evpncontroller.LeaseName(string(vm.UID), "net0", n.Name)}, lease))
 	if err := central.Delete(ctx, lease); !apierrors.IsForbidden(err) {
 		t.Fatalf("expected a read-only lease reader, got %v", err)
 	}
