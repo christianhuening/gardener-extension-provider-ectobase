@@ -17,7 +17,9 @@ import (
 	kubeutils "github.com/gardener/gardener/pkg/utils/kubernetes"
 	machine "github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,6 +34,9 @@ const (
 // import can resurrect Machines that MCM has already retired in a rollout.
 // Gardenlet clears status.state after success, so it remains intact here.
 func (a Actuator) Restore(ctx context.Context, log logr.Logger, w *ext.Worker, c *controller.Cluster) error {
+	if c == nil || c.Shoot == nil || c.CloudProfile == nil {
+		return fmt.Errorf("missing Shoot or CloudProfile during restore")
+	}
 	live, err := a.currentWorker(ctx, w)
 	if err != nil {
 		return err
@@ -66,10 +71,10 @@ func (a Actuator) Restore(ctx context.Context, log logr.Logger, w *ext.Worker, c
 			return fmt.Errorf("starting MCM after snapshot import: %w", err)
 		}
 	}
-	if err := a.resumeRollouts(ctx, w, state, id, replay && !controller.IsHibernated(c)); err != nil {
+	if err := a.resumeRollouts(ctx, w, c, state, id, replay); err != nil {
 		return err
 	}
-	if err := a.refreshImport(ctx, w, id); err != nil {
+	if err := a.refreshImport(ctx, w, c, id); err != nil {
 		return err
 	}
 	return a.Actuator.Reconcile(ctx, log, w, c)
@@ -93,7 +98,20 @@ func (a Actuator) currentWorker(ctx context.Context, w *ext.Worker) (*ext.Worker
 
 // The adoption wait can outlive an operation. Check the recorded import
 // again before releasing each pause and before returning to reconciliation.
-func (a Actuator) refreshImport(ctx context.Context, w *ext.Worker, id string) error {
+func (a Actuator) refreshImport(ctx context.Context, w *ext.Worker, c *controller.Cluster, id string) error {
+	// Gardenlet can refresh the CloudProfile independently of the Worker.
+	// Ignore unrelated Shoot status updates while MCM is adopting a VM.
+	cluster, err := controller.GetCluster(ctx, a.Reader, w.Namespace)
+	if err != nil {
+		return err
+	}
+	if cluster.ObjectMeta.UID != c.ObjectMeta.UID || cluster.ObjectMeta.DeletionTimestamp != nil ||
+		cluster.Shoot == nil || cluster.Shoot.UID != c.Shoot.UID || controller.IsHibernationEnabled(cluster) != controller.IsHibernationEnabled(c) {
+		return fmt.Errorf("Shoot changed during restore")
+	}
+	if cluster.CloudProfile == nil || !equality.Semantic.DeepEqual(cluster.CloudProfile.Spec, c.CloudProfile.Spec) {
+		return fmt.Errorf("CloudProfile changed during restore")
+	}
 	live, err := a.currentWorker(ctx, w)
 	if err != nil {
 		return err
@@ -123,7 +141,7 @@ func (a Actuator) recordImport(ctx context.Context, w *ext.Worker, id string) er
 	})
 }
 
-func (a Actuator) resumeRollouts(ctx context.Context, w *ext.Worker, state *shootstate.MachineState, id string, replay bool) error {
+func (a Actuator) resumeRollouts(ctx context.Context, w *ext.Worker, c *controller.Cluster, state *shootstate.MachineState, id string, replay bool) error {
 	deps := &machine.MachineDeploymentList{}
 	if err := a.Reader.List(ctx, deps, client.InNamespace(w.Namespace)); err != nil {
 		return err
@@ -141,7 +159,7 @@ func (a Actuator) resumeRollouts(ctx context.Context, w *ext.Worker, state *shoo
 			if dep.Spec.Replicas == 0 {
 				continue
 			}
-		} else if !replay || saved == nil || dep.Spec.Paused || dep.Spec.Replicas == 0 {
+		} else if !replay || controller.IsHibernated(c) || saved == nil || dep.Spec.Paused || dep.Spec.Replicas == 0 {
 			continue
 		}
 		// Even an initially unchanged pool may have a new class on retry.
@@ -157,15 +175,53 @@ func (a Actuator) resumeRollouts(ctx context.Context, w *ext.Worker, state *shoo
 			return err
 		}
 	}
+	if len(paused) == 0 {
+		return nil
+	}
+	if err := a.refreshImport(ctx, w, c, id); err != nil {
+		return err
+	}
+	targets, err := a.stageRollouts(ctx, w, c, paused)
+	if err != nil {
+		return err
+	}
 	for _, dep := range paused {
-		if err := a.resume(ctx, w, dep, id); err != nil {
+		if err := a.resume(ctx, w, c, dep, id, targets[dep.Name]); err != nil {
 			return fmt.Errorf("resuming rollout of %s: %w", dep.Name, err)
 		}
 	}
 	return nil
 }
 
-func (a Actuator) resume(ctx context.Context, w *ext.Worker, paused *machine.MachineDeployment, id string) error {
+// The checkpoint describes the source snapshot. The target CloudProfile
+// can change between attempts, even if the Worker generation stays the same.
+// Stage and verify the current classes before releasing any deployment.
+func (a Actuator) stageRollouts(ctx context.Context, w *ext.Worker, c *controller.Cluster, paused []*machine.MachineDeployment) (map[string]string, error) {
+	d := &delegate{seed: a.Seed, reader: a.Reader, worker: w, cluster: c}
+	desired, err := d.GenerateMachineDeployments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	targets := make(map[string]string, len(paused))
+	classes := sets.New[string]()
+	for _, dep := range paused {
+		target := desired.FindByName(dep.Name)
+		if target == nil {
+			return nil, fmt.Errorf("no current target for paused deployment %s", dep.Name)
+		}
+		targets[dep.Name] = target.ClassName
+		classes.Insert(target.ClassName)
+	}
+	if err := d.deployClasses(ctx, classes); err != nil {
+		return nil, err
+	}
+	if err := d.waitForClasses(ctx, classes); err != nil {
+		return nil, err
+	}
+	return targets, nil
+}
+
+func (a Actuator) resume(ctx context.Context, w *ext.Worker, c *controller.Cluster, paused *machine.MachineDeployment, id, className string) error {
 	// MCM updates the deployment's status during adoption. Never clear a
 	// different pause or patch a same-name replacement.
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -173,16 +229,17 @@ func (a Actuator) resume(ctx context.Context, w *ext.Worker, paused *machine.Mac
 		if err := a.Reader.Get(ctx, client.ObjectKeyFromObject(paused), live); err != nil {
 			return err
 		}
-		if live.UID != paused.UID || live.DeletionTimestamp != nil {
+		if live.UID != paused.UID || live.Generation != paused.Generation || live.DeletionTimestamp != nil {
 			return fmt.Errorf("MachineDeployment changed during adoption")
 		}
 		if live.Annotations[adoptingSnapshot] != id {
 			return nil
 		}
-		if err := a.refreshImport(ctx, w, id); err != nil {
+		if err := a.refreshImport(ctx, w, c, id); err != nil {
 			return err
 		}
 		patch := client.MergeFromWithOptions(live.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		live.Spec.Template.Spec.Class.Name = className
 		live.Spec.Paused = false
 		delete(live.Annotations, adoptingSnapshot)
 		return a.Seed.Patch(ctx, live, patch)

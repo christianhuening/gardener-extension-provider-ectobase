@@ -15,10 +15,12 @@ import (
 	garden "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
 	ext "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
+	"github.com/gardener/gardener/pkg/extensions"
 	"github.com/gardener/gardener/pkg/utils/gardener/shootstate"
 	machine "github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
 	"github.com/go-logr/logr"
 	apps "k8s.io/api/apps/v1"
+	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -76,6 +78,7 @@ func restoreFixture(t *testing.T) (client.Client, *ext.Worker, *controller.Clust
 	if err := seed.Status().Update(ctx, w); err != nil {
 		t.Fatal(err)
 	}
+	syncProfile(t, seed, c)
 	return seed, w, c, vm
 }
 
@@ -126,7 +129,7 @@ func TestRestoreRetryDuringAdoption(t *testing.T) {
 	seed, w, c, vm := restoreFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	changeProfile(c)
+	changeProfile(t, seed, c)
 	stale := w.DeepCopy()
 	a := worker.Actuator{Seed: seed, Reader: duringAdoption(seed, func() error { return context.Canceled }), Actuator: rollout{seed: seed}}
 	if err := a.Restore(ctx, logr.Discard(), w, c); !errors.Is(err, context.Canceled) {
@@ -219,16 +222,18 @@ func TestRestoreRetryIncompleteImport(t *testing.T) {
 }
 
 func TestRestoreGuards(t *testing.T) {
-	for _, tc := range []string{"different-worker", "operator-pause", "hibernated"} {
+	for _, tc := range []string{"different-worker", "missing-profile", "operator-pause", "hibernated"} {
 		t.Run(tc, func(t *testing.T) {
 			seed, w, c, vm := restoreFixture(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			a := worker.Actuator{Seed: seed, Reader: seed, Actuator: rollout{seed: seed}}
-			changeProfile(c)
+			changeProfile(t, seed, c)
 			name := vm.Labels[workers.LabelKeyMachineDeploymentName]
 			key := client.ObjectKey{Namespace: namespace, Name: name}
 			switch tc {
+			case "missing-profile":
+				c.CloudProfile = nil
 			case "different-worker":
 				w.UID = "old-worker"
 			case "operator-pause":
@@ -240,13 +245,14 @@ func TestRestoreGuards(t *testing.T) {
 			case "hibernated":
 				c.Shoot.Spec.Hibernation = &garden.Hibernation{Enabled: new(true)}
 				c.Shoot.Status.IsHibernated = true
+				syncProfile(t, seed, c)
 				mcm := stoppedMCM()
 				if err := seed.Create(ctx, mcm); err != nil {
 					t.Fatal(err)
 				}
 			}
 			err := a.Restore(ctx, logr.Discard(), w, c)
-			if tc == "different-worker" {
+			if tc == "different-worker" || tc == "missing-profile" {
 				if err == nil || errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("expected identity error: %v", err)
 				}
@@ -329,9 +335,22 @@ func TestRestoreRetryConcurrentWorkerUpdate(t *testing.T) {
 	}
 }
 
-func changeProfile(c *controller.Cluster) {
+func syncProfile(t *testing.T, seed client.Client, c *controller.Cluster) {
+	t.Helper()
+	if err := extensions.SyncClusterResourceToSeed(t.Context(), seed, namespace, c.Shoot, c.CloudProfile, nil); err != nil {
+		t.Fatal(err)
+	}
+	live, err := controller.GetCluster(t.Context(), seed, namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*c = *live
+}
+
+func changeProfile(t *testing.T, seed client.Client, c *controller.Cluster) {
 	raw := c.CloudProfile.Spec.ProviderConfig.Raw
 	c.CloudProfile.Spec.ProviderConfig.Raw = bytes.ReplaceAll(raw, []byte("linux:1.0"), []byte("linux:next"))
+	syncProfile(t, seed, c)
 }
 
 // A name collision is not proof of a previous import. Recover on the same
@@ -349,7 +368,7 @@ func TestRestoreRetryCollision(t *testing.T) {
 			switch tc {
 			case "provider-id", "changed-profile":
 				if tc == "changed-profile" {
-					changeProfile(c)
+					changeProfile(t, seed, c)
 				}
 				other.Spec.ProviderID = "ectobase://tenant/live-worker/different"
 			case "class":
@@ -382,6 +401,7 @@ func TestRestoreRetryCollision(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.CloudProfile = before
+			syncProfile(t, seed, c)
 			if err := a.Restore(ctx, logr.Discard(), w, c); err != nil {
 				t.Fatal(err)
 			}
@@ -443,7 +463,7 @@ func TestRestoreRetryChangedProfile(t *testing.T) {
 					},
 				})
 			case "superseded-snapshot":
-				changeProfile(c)
+				changeProfile(t, seed, c)
 				a.Reader = duringAdoption(seed, func() error { return interrupted })
 			}
 			if err := a.Restore(ctx, logr.Discard(), w, c); !errors.Is(err, interrupted) {
@@ -465,7 +485,7 @@ func TestRestoreRetryChangedProfile(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				changeProfile(c)
+				changeProfile(t, seed, c)
 			}
 			a = worker.Actuator{Seed: seed, Reader: duringAdoption(seed, func() error { return context.Canceled }), Actuator: rollout{seed: seed}}
 			if err := a.Restore(ctx, logr.Discard(), w, c); !errors.Is(err, context.Canceled) {
@@ -492,18 +512,21 @@ func TestRestoreRetryChangedProfile(t *testing.T) {
 }
 
 func TestRestoreRetryStaleOperation(t *testing.T) {
-	for _, tc := range []string{"before-import", "operation", "snapshot", "generation", "deletion", "before-handoff"} {
+	for _, tc := range []string{"before-import", "operation", "snapshot", "generation", "deletion", "before-handoff", "profile"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			seed, w, c, vm := restoreFixture(t)
 			a := worker.Actuator{Seed: seed, Reader: seed, Actuator: rollout{seed: seed}}
+			original := c.CloudProfile.DeepCopy()
 			change := func() error {
 				current := &ext.Worker{}
 				if err := seed.Get(ctx, client.ObjectKeyFromObject(w), current); err != nil {
 					return err
 				}
 				switch tc {
+				case "profile":
+					return extensions.SyncClusterResourceToSeed(ctx, seed, namespace, c.Shoot, original, nil)
 				case "generation":
 					current.Generation++
 				case "deletion":
@@ -530,7 +553,7 @@ func TestRestoreRetryStaleOperation(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				changeProfile(c)
+				changeProfile(t, seed, c)
 				a.Reader = duringAdoption(seed, func() error { markRunning(t, seed, vm); return change() })
 			}
 			err := a.Restore(ctx, logr.Discard(), w, c)
@@ -546,6 +569,93 @@ func TestRestoreRetryStaleOperation(t *testing.T) {
 				}
 			} else if tc != "before-handoff" && (err != nil || !dep.Spec.Paused) {
 				t.Fatalf("stale restore released the deployment pause: %v", err)
+			}
+		})
+	}
+}
+
+// The same source snapshot may be retried under a new CloudProfile.
+// The first unpaused template is observable by MCM even
+// when normal reconciliation fails immediately afterwards.
+func TestRestoreRetryPausedProfile(t *testing.T) {
+	for _, tc := range []string{"rollback", "third-image", "invalid-profile", "foreign-class", "foreign-secret"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			seed, w, c, vm := restoreFixture(t)
+			original := c.CloudProfile.DeepCopy()
+			changeProfile(t, seed, c)
+			a := worker.Actuator{Seed: seed, Reader: duringAdoption(seed, func() error { return context.Canceled }), Actuator: rollout{seed: seed}}
+			if err := a.Restore(ctx, logr.Discard(), w, c); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected interruption: %v", err)
+			}
+			markRunning(t, seed, vm)
+			key := client.ObjectKey{Namespace: namespace, Name: vm.Labels[workers.LabelKeyMachineDeploymentName]}
+			paused := &machine.MachineDeployment{}
+			if err := seed.Get(ctx, key, paused); err != nil || !paused.Spec.Paused || paused.Spec.Template.Spec.Class.Name == vm.Spec.Class.Name {
+				t.Fatalf("no paused image change: %v", err)
+			}
+			c.CloudProfile = original
+			desired := vm.Spec.Class.Name
+			if tc == "invalid-profile" {
+				c.CloudProfile.Spec.ProviderConfig = nil
+			} else if tc != "rollback" {
+				cfg := c.CloudProfile.Spec.ProviderConfig
+				cfg.Raw = bytes.ReplaceAll(cfg.Raw, []byte("linux:1.0"), []byte("linux:third"))
+				d, err := (worker.Factory{Seed: seed}).WorkerDelegate(ctx, w, c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				deps, err := d.GenerateMachineDeployments(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				desired = deps.FindByName(key.Name).ClassName
+				meta := metav1.ObjectMeta{Name: desired, Namespace: namespace}
+				if tc == "foreign-class" {
+					if err := seed.Create(ctx, &machine.MachineClass{ObjectMeta: meta, Provider: "other"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc == "foreign-secret" {
+					if err := seed.Create(ctx, &core.Secret{ObjectMeta: meta}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			syncProfile(t, seed, c)
+			interrupted := errors.New("normal reconciliation failed")
+			released := false
+			watched := interceptor.NewClient(seed.(client.WithWatch), interceptor.Funcs{
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if dep, ok := obj.(*machine.MachineDeployment); ok && !dep.Spec.Paused {
+						released = true
+						if dep.Spec.Template.Spec.Class.Name != desired {
+							t.Errorf("unpaused superseded template %s", dep.Spec.Template.Spec.Class.Name)
+						}
+						for _, resource := range []client.Object{&machine.MachineClass{}, &core.Secret{}} {
+							if err := seed.Get(ctx, client.ObjectKey{Namespace: namespace, Name: desired}, resource); err != nil {
+								t.Errorf("target class and OS data must exist before rollout: %v", err)
+							}
+						}
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			})
+			a = worker.Actuator{Seed: watched, Reader: seed, Actuator: rollout{seed: seed, result: interrupted}}
+			err := a.Restore(ctx, logr.Discard(), w, c)
+			live := &machine.MachineDeployment{}
+			if e := seed.Get(ctx, key, live); e != nil {
+				t.Fatal(e)
+			}
+			if tc != "rollback" && tc != "third-image" {
+				if released || err == nil || errors.Is(err, interrupted) || !live.Spec.Paused {
+					t.Fatalf("unpaused an invalid target: %v", err)
+				}
+				return
+			}
+			if !released || !errors.Is(err, interrupted) || live.Spec.Paused || live.Spec.Template.Spec.Class.Name != desired {
+				t.Fatalf("released obsolete class %s, expected %s at handoff: %v", live.Spec.Template.Spec.Class.Name, desired, err)
 			}
 		})
 	}
