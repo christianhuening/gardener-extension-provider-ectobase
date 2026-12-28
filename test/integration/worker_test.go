@@ -3,6 +3,7 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -81,20 +82,7 @@ func testWorker(t *testing.T, c client.Client, restricted *rest.Config, shoot *g
 	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: w.Status.MachineDeployments[0].Name}, deployment); err != nil {
 		t.Fatal(err)
 	}
-	class := &machine.MachineClass{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: deployment.Spec.Template.Spec.Class.Name}, class); err != nil {
-		t.Fatal(err)
-	}
-	if class.Provider != "ectobase" || class.SecretRef == nil || class.CredentialsSecretRef == nil || *class.CredentialsSecretRef != infra.Spec.SecretRef {
-		t.Fatal("wrong class or secret references")
-	}
-	data := &core.Secret{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: class.SecretRef.Name}, data); err != nil {
-		t.Fatal(err)
-	}
-	if len(data.Data) != 1 || string(data.Data["userData"]) != string(secret.Data[ext.OperatingSystemConfigSecretDataKey]) {
-		t.Fatal("init data lost or mixed with credentials")
-	}
+	class, data := checkClass(t, c, deployment.Spec.Template.Spec.Class.Name, secret, infra.Spec.SecretRef)
 	mcm := &apps.Deployment{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: "machine-controller-manager"}, mcm); err != nil {
 		t.Fatal(err)
@@ -163,4 +151,25 @@ func deployWorker(t *testing.T, c client.Client, shoot *garden.Shoot, profile *g
 		t.Fatal(err)
 	}
 	return component, secret
+}
+
+func checkClass(t *testing.T, c client.Client, name string, source *core.Secret, credentials core.SecretReference) (*machine.MachineClass, *core.Secret) {
+	t.Helper()
+	ctx := t.Context()
+	class := &machine.MachineClass{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: name}, class); err != nil {
+		t.Fatal(err)
+	}
+	if class.Provider != "ectobase" || class.SecretRef == nil || class.CredentialsSecretRef == nil || *class.CredentialsSecretRef != credentials ||
+		class.SecretRef.Namespace != shootNS || class.SecretRef.Name == credentials.Name {
+		t.Fatal("wrong class or secret references")
+	}
+	data := &core.Secret{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: class.SecretRef.Name}, data); err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Data) != 1 || len(data.Data["userData"]) == 0 || !bytes.Equal(data.Data["userData"], source.Data[ext.OperatingSystemConfigSecretDataKey]) {
+		t.Fatal("init data lost or mixed with credentials")
+	}
+	return class, data
 }

@@ -40,12 +40,15 @@ func TestProviderPair(t *testing.T) {
 	if os.Getenv("ECTOBASE_TEST_MCM") == "" {
 		t.Skip("use make pair")
 	}
-	ctx := t.Context()
-	central := startCentral(t)
+	// Bound all rollout waits together, leaving five minutes of the Go
+	// test timeout for stopping the simulator and both Kubernetes APIs.
+	ctx, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
+	defer cancel()
+	central := startCentral(ctx, t)
 	seed, seedConfig := startSeed(t, false)
 	target, targetConfig := startShoot(t)
 	_, port, hook := startExtension(t, seed, seedConfig)
-	component := prepareWorker(t, seed, central)
+	component, source, infra := prepareWorker(ctx, t, seed, central)
 	installMCM(t, seed, target, seedConfig, targetConfig, port, hook)
 	t.Log("Started upstream MCM and the Ectobase sidecar with the TLS webhook patch")
 
@@ -88,7 +91,14 @@ func TestProviderPair(t *testing.T) {
 		t.Fatal("expected one bootstrap token on the Shoot")
 	}
 	tokenKey := client.ObjectKeyFromObject(&tokens.Items[0])
-	node := registerNode(t, seed, target, targetConfig, central, vm)
+	class, data := checkClass(t, seed, worker.Spec.Class.Name, source, infra.Spec.SecretRef)
+	node := registerNode(t, seed, target, targetConfig, central, vm, infra)
+	template := class.NodeTemplate
+	if template == nil || template.Region != "lab" || template.Zone != "lab-a" ||
+		vm.Labels[provider.RegionLabel] != template.Region || vm.Labels[provider.ZoneLabel] != template.Zone ||
+		node.Labels[core.LabelTopologyRegion] != template.Region || node.Labels[core.LabelTopologyZone] != template.Zone {
+		t.Fatal("MachineClass, Central VM and Node must agree on lab/lab-a placement")
+	}
 	if node.Spec.ProviderID != worker.Spec.ProviderID {
 		t.Fatalf("cloud-node ID %q differs from MCM %q", node.Spec.ProviderID, worker.Spec.ProviderID)
 	}
@@ -124,6 +134,8 @@ func TestProviderPair(t *testing.T) {
 		}
 	}
 	absent(seed, key, &machine.Machine{})
+	absent(seed, client.ObjectKeyFromObject(class), &machine.MachineClass{})
+	absent(seed, client.ObjectKeyFromObject(data), &core.Secret{})
 	absent(target, client.ObjectKeyFromObject(node), &core.Node{})
 	absent(central.api, tenantKey, &compute.Machine{})
 	for _, disk := range vm.Spec.Volumes {
@@ -144,9 +156,8 @@ func must(t *testing.T, err error) {
 	}
 }
 
-func prepareWorker(t *testing.T, seed client.Client, central tenant) gardenworker.Interface {
+func prepareWorker(ctx context.Context, t *testing.T, seed client.Client, central tenant) (gardenworker.Interface, *core.Secret, *ext.Infrastructure) {
 	t.Helper()
-	ctx := t.Context()
 	must(t, seed.Create(ctx, &core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: shootNS}}))
 	must(t, seed.Create(ctx, central.secret))
 	var err error
@@ -172,11 +183,11 @@ func prepareWorker(t *testing.T, seed client.Client, central tenant) gardenworke
 	if status.NetworkUID != string(central.network.UID) {
 		t.Fatal("missing Central network identity")
 	}
-	component, _ := deployWorker(t, seed, shoot, profile, i, []byte("#cloud-config\nhostname: <<MACHINE_NAME>>\n# token=<<BOOTSTRAP_TOKEN>>\n"))
-	return component
+	component, source := deployWorker(t, seed, shoot, profile, i, []byte("#cloud-config\nhostname: <<MACHINE_NAME>>\n# token=<<BOOTSTRAP_TOKEN>>\n"))
+	return component, source, i
 }
 
-func registerNode(t *testing.T, seed, target client.Client, targetConfig *rest.Config, central tenant, vm *compute.Machine) *core.Node {
+func registerNode(t *testing.T, seed, target client.Client, targetConfig *rest.Config, central tenant, vm *compute.Machine, infra *ext.Infrastructure) *core.Node {
 	t.Helper()
 	ctx := t.Context()
 	applyManagedResource(t, seed, seed, "extension-controlplane-seed")
@@ -214,7 +225,5 @@ func registerNode(t *testing.T, seed, target client.Client, targetConfig *rest.C
 	must(t, err)
 	reader, err := manager.CentralClient(cfg)
 	must(t, err)
-	infra := &ext.Infrastructure{}
-	must(t, seed.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: "test"}, infra))
 	return initializeNode(t, target, central.api, shoot, reader, central.network, vm, infra)
 }

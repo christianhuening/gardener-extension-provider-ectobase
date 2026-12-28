@@ -3,6 +3,7 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -34,9 +35,8 @@ type tenant struct {
 	secret   *core.Secret
 }
 
-func startCentral(t *testing.T) tenant {
+func startCentral(ctx context.Context, t *testing.T) tenant {
 	t.Helper()
-	ctx := t.Context()
 	dir := os.Getenv("ECTOBASE_TEST_DIR")
 	if dir == "" {
 		dir = filepath.Join(t.TempDir(), "sim")

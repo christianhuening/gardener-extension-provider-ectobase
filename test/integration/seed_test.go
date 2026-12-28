@@ -141,7 +141,8 @@ func startSeed(t *testing.T, withCentralFixture bool) (client.Client, *rest.Conf
 			testEnv.CRDDirectoryPaths = append(testEnv.CRDDirectoryPaths, filepath.Join(dir, "10-crd-monitoring.coreos.com_"+kind+".yaml"))
 		}
 	}
-	config := startAPI(t, testEnv)
+	config, err := startAPI(t, testEnv)
+	must(t, err)
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{garden.AddSeedSchemeToScheme, evpn.AddToScheme, compute.AddToScheme} {
 		if err := add(scheme); err != nil {
@@ -156,18 +157,43 @@ func startSeed(t *testing.T, withCentralFixture bool) (client.Client, *rest.Conf
 	return seed, config
 }
 
-func startAPI(t *testing.T, testEnv *envtest.Environment) *rest.Config {
+func startAPI(t *testing.T, testEnv *envtest.Environment) (*rest.Config, error) {
 	t.Helper()
 	log.SetLogger(logr.Discard())
 	testEnv.UseExistingCluster = new(false)
-	config, err := testEnv.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() {
 		if err := testEnv.Stop(); err != nil {
 			t.Error(err)
 		}
 	})
-	return config
+	return testEnv.Start()
+}
+
+// envtest starts both subprocesses before it tries to install the CRDs.
+func TestSeedStartupCleanup(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("use make integration")
+	}
+	env := &envtest.Environment{ErrorIfCRDPathMissing: true, CRDDirectoryPaths: []string{filepath.Join(t.TempDir(), "missing.yaml")}}
+	var dirs []string
+	t.Cleanup(func() {
+		// Ensure a failing regression test cannot itself strand the processes.
+		if env.ControlPlane.Etcd != nil && env.ControlPlane.Etcd.DataDir != "" {
+			must(t, env.Stop())
+		}
+	})
+	if !t.Run("missingCRD", func(t *testing.T) {
+		config, err := startAPI(t, env)
+		if err == nil || config == nil {
+			t.Fatalf("expected a CRD error after startup, got %v", err)
+		}
+		dirs = []string{env.ControlPlane.Etcd.DataDir, env.ControlPlane.APIServer.CertDir}
+	}) {
+		return
+	}
+	for _, dir := range dirs {
+		if _, err := os.Stat(dir); dir == "" || !os.IsNotExist(err) {
+			t.Errorf("expected removal of %q after failed startup, got %v", dir, err)
+		}
+	}
 }

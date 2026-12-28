@@ -29,7 +29,8 @@ import (
 
 func startShoot(t *testing.T) (client.Client, *rest.Config) {
 	t.Helper()
-	cfg := startAPI(t, &envtest.Environment{})
+	cfg, err := startAPI(t, &envtest.Environment{})
+	must(t, err)
 	c, err := client.New(cfg, client.Options{})
 	must(t, err)
 	return c, cfg
