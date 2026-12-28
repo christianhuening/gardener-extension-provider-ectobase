@@ -22,8 +22,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/worker"
 )
@@ -124,78 +124,48 @@ func TestRestoreRetryAfterHandoff(t *testing.T) {
 
 func TestRestoreRetryDuringAdoption(t *testing.T) {
 	seed, w, c, vm := restoreFixture(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	raw := c.CloudProfile.Spec.ProviderConfig.Raw
-	c.CloudProfile.Spec.ProviderConfig.Raw = bytes.ReplaceAll(raw, []byte("linux:1.0"), []byte("linux:next"))
-	attempt := func(ctx context.Context, w *ext.Worker) error {
-		a := worker.Actuator{Seed: seed, Reader: seed, Actuator: rollout{seed: seed}}
-		return a.Restore(ctx, logr.Discard(), w, c)
-	}
-	first, stop := context.WithCancel(ctx)
-	done := make(chan error, 1)
+	changeProfile(c)
 	stale := w.DeepCopy()
-	go func() { done <- attempt(first, w) }()
-	var dep machine.MachineDeployment
-	err := wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(ctx context.Context) (bool, error) {
-		deps := &machine.MachineDeploymentList{}
-		if err := seed.List(ctx, deps, client.InNamespace(namespace)); err != nil {
-			return false, err
-		}
-		if len(deps.Items) == 0 {
-			return false, nil
-		}
-		dep = deps.Items[0]
-		return true, nil
+	a := worker.Actuator{Seed: seed, Reader: duringAdoption(seed, func() error { return context.Canceled }), Actuator: rollout{seed: seed}}
+	if err := a.Restore(ctx, logr.Discard(), w, c); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected interruption during adoption: %v", err)
+	}
+	key := client.ObjectKey{Namespace: namespace, Name: vm.Labels[workers.LabelKeyMachineDeploymentName]}
+	dep := &machine.MachineDeployment{}
+	if err := seed.Get(ctx, key, dep); err != nil {
+		t.Fatal(err)
+	}
+	if !dep.Spec.Paused || dep.Spec.Template.Spec.Class.Name == vm.Spec.Class.Name {
+		t.Fatal("expected changed deployment to wait for adoption")
+	}
+	markRunning(t, seed, vm)
+
+	// MCM updates status between the final read and the unpause patch.
+	a.Reader = seed
+	updated := false
+	a.Seed = interceptor.NewClient(seed.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*machine.MachineDeployment); ok && !updated {
+				dep.Status.Replicas = 1
+				if err := cl.Update(ctx, dep); err != nil {
+					return err
+				}
+				updated = true
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
 	})
-	stop()
-	stopped := <-done
-	if err != nil {
+	if err := a.Restore(ctx, logr.Discard(), stale, c); err != nil {
 		t.Fatal(err)
 	}
-	if !dep.Spec.Paused || dep.Spec.Template.Spec.Class.Name == vm.Spec.Class.Name || !errors.Is(stopped, context.Canceled) {
-		t.Fatalf("expected changed deployment to wait for adoption, paused=%v, restore=%v", dep.Spec.Paused, stopped)
-	}
-	live := &machine.Machine{}
-	if err := seed.Get(ctx, client.ObjectKeyFromObject(vm), live); err != nil {
+	if err := seed.Get(ctx, key, dep); err != nil {
 		t.Fatal(err)
 	}
-	live.Status.CurrentStatus.Phase = machine.MachineRunning
-	if err := seed.Update(ctx, live); err != nil {
-		t.Fatal(err)
-	}
-	seed = &busySeed{Client: seed, dep: client.ObjectKeyFromObject(&dep)}
-	if err := attempt(ctx, stale); err != nil {
-		t.Fatal(err)
-	}
-	if err := seed.Get(ctx, client.ObjectKeyFromObject(&dep), &dep); err != nil {
-		t.Fatal(err)
-	}
-	if dep.Spec.Paused || dep.Status.Replicas != 1 {
+	if !updated || dep.Spec.Paused || dep.Status.Replicas != 1 {
 		t.Fatal("expected rollout to resume and keep the concurrent status update")
 	}
-}
-
-// MCM updates Deployment status while a restored Machine becomes Running.
-type busySeed struct {
-	client.Client
-	dep     client.ObjectKey
-	changed bool
-}
-
-func (s *busySeed) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	if _, ok := list.(*machine.MachineList); ok && !s.changed {
-		dep := &machine.MachineDeployment{}
-		if err := s.Get(ctx, s.dep, dep); err != nil {
-			return err
-		}
-		dep.Status.Replicas = 1
-		if err := s.Update(ctx, dep); err != nil {
-			return err
-		}
-		s.changed = true
-	}
-	return s.Client.List(ctx, list, opts...)
 }
 
 // A failed import must not suppress a later attempt. A newer snapshot
@@ -249,24 +219,18 @@ func TestRestoreRetryIncompleteImport(t *testing.T) {
 }
 
 func TestRestoreGuards(t *testing.T) {
-	for _, tc := range []string{"different-worker", "mismatched-id", "operator-pause", "hibernated"} {
+	for _, tc := range []string{"different-worker", "operator-pause", "hibernated"} {
 		t.Run(tc, func(t *testing.T) {
 			seed, w, c, vm := restoreFixture(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			a := worker.Actuator{Seed: seed, Reader: seed, Actuator: rollout{seed: seed}}
-			raw := c.CloudProfile.Spec.ProviderConfig.Raw
-			c.CloudProfile.Spec.ProviderConfig.Raw = bytes.ReplaceAll(raw, []byte("linux:1.0"), []byte("linux:next"))
+			changeProfile(c)
 			name := vm.Labels[workers.LabelKeyMachineDeploymentName]
 			key := client.ObjectKey{Namespace: namespace, Name: name}
 			switch tc {
 			case "different-worker":
 				w.UID = "old-worker"
-			case "mismatched-id":
-				vm.Spec.ProviderID = "ectobase://tenant/live-worker/different"
-				if err := seed.Create(ctx, vm); err != nil {
-					t.Fatal(err)
-				}
 			case "operator-pause":
 				existing := liveDeployment(name, vm.Spec.Class.Name)
 				existing.Spec.Paused = true
@@ -282,7 +246,7 @@ func TestRestoreGuards(t *testing.T) {
 				}
 			}
 			err := a.Restore(ctx, logr.Discard(), w, c)
-			if tc == "different-worker" || tc == "mismatched-id" {
+			if tc == "different-worker" {
 				if err == nil || errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("expected identity error: %v", err)
 				}
@@ -360,6 +324,228 @@ func TestRestoreRetryConcurrentWorkerUpdate(t *testing.T) {
 			}
 			if w.Status.LastOperation.Progress != 10 {
 				t.Fatal("lost the concurrent status update")
+			}
+		})
+	}
+}
+
+func changeProfile(c *controller.Cluster) {
+	raw := c.CloudProfile.Spec.ProviderConfig.Raw
+	c.CloudProfile.Spec.ProviderConfig.Raw = bytes.ReplaceAll(raw, []byte("linux:1.0"), []byte("linux:next"))
+}
+
+// A name collision is not proof of a previous import. Recover on the same
+// Worker after the operator removes the conflicting seed resource.
+func TestRestoreRetryCollision(t *testing.T) {
+	for _, tc := range []string{"provider-id", "changed-profile", "class", "deployment", "set-class", "set-selector"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			seed, w, c, vm := restoreFixture(t)
+			a := worker.Actuator{Seed: seed, Reader: seed, Actuator: rollout{seed: seed}}
+			before := c.CloudProfile.DeepCopy()
+			other := vm.DeepCopy()
+			var foreign client.Object = other
+			switch tc {
+			case "provider-id", "changed-profile":
+				if tc == "changed-profile" {
+					changeProfile(c)
+				}
+				other.Spec.ProviderID = "ectobase://tenant/live-worker/different"
+			case "class":
+				other.Spec.Class.Name = "other"
+			case "deployment":
+				other.Labels[workers.LabelKeyMachineDeploymentName] = "other"
+			case "set-class", "set-selector":
+				set := &machine.MachineSet{ObjectMeta: metav1.ObjectMeta{Name: "pool-set", Namespace: namespace}}
+				set.Spec.Template.Spec.Class = vm.Spec.Class
+				if tc == "set-class" {
+					set.Spec.Template.Spec.Class.Name = "other"
+				} else {
+					set.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"pool": "other"}}
+				}
+				foreign = set
+			}
+			mcm := stoppedMCM()
+			for _, obj := range []client.Object{foreign, mcm} {
+				if err := seed.Create(ctx, obj); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := a.Restore(ctx, logr.Discard(), w, c); err == nil || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected immediate collision error, got %v", err)
+			}
+			if err := seed.Get(ctx, client.ObjectKeyFromObject(mcm), mcm); err != nil || mcm.Spec.Replicas == nil || *mcm.Spec.Replicas != 0 {
+				t.Errorf("collision must stop import before MCM starts: %v", err)
+			}
+			if err := seed.Delete(ctx, foreign); err != nil {
+				t.Fatal(err)
+			}
+			c.CloudProfile = before
+			if err := a.Restore(ctx, logr.Discard(), w, c); err != nil {
+				t.Fatal(err)
+			}
+			live := &machine.Machine{}
+			if err := seed.Get(ctx, client.ObjectKeyFromObject(vm), live); err != nil || live.Spec.ProviderID != vm.Spec.ProviderID {
+				t.Fatalf("retry failed to restore the original worker: %v", err)
+			}
+			set := &machine.MachineSet{}
+			if err := seed.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "pool-set"}, set); err != nil || set.Spec.Template.Spec.Class != vm.Spec.Class {
+				t.Fatalf("retry failed to restore the original set: %v", err)
+			}
+		})
+	}
+}
+
+// Stop at the first adoption poll, or simulate a concurrent change just
+// before MCM reports the original Machine as Running.
+func duringAdoption(seed client.Client, onPoll func() error) client.Reader {
+	return interceptor.NewClient(seed.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*machine.MachineList); ok {
+				if err := onPoll(); err != nil {
+					return err
+				}
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+}
+
+func markRunning(t *testing.T, seed client.Client, vm *machine.Machine) {
+	t.Helper()
+	live := &machine.Machine{}
+	if err := seed.Get(t.Context(), client.ObjectKeyFromObject(vm), live); err != nil {
+		t.Fatal(err)
+	}
+	live.Status.CurrentStatus.Phase = machine.MachineRunning
+	if err := seed.Update(t.Context(), live); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreRetryChangedProfile(t *testing.T) {
+	for _, tc := range []string{"before-checkpoint", "after-checkpoint", "superseded-snapshot"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			seed, w, c, vm := restoreFixture(t)
+			interrupted := errors.New("stopped before rollout")
+			a := worker.Actuator{Seed: seed, Reader: seed, Actuator: rollout{seed: seed, result: interrupted}}
+			switch tc {
+			case "before-checkpoint":
+				a.Seed = interceptor.NewClient(seed.(client.WithWatch), interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, cl client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if name == "scale" {
+							return interrupted
+						}
+						return cl.SubResource(name).Patch(ctx, obj, patch, opts...)
+					},
+				})
+			case "superseded-snapshot":
+				changeProfile(c)
+				a.Reader = duringAdoption(seed, func() error { return interrupted })
+			}
+			if err := a.Restore(ctx, logr.Discard(), w, c); !errors.Is(err, interrupted) {
+				t.Fatalf("first import did not stop as expected: %v", err)
+			}
+			if tc == "superseded-snapshot" {
+				state, err := shootstate.UnmarshalMachineState(w.Status.State.Raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, saved := range state.MachineDeployments {
+					saved.MachineSets[0].Annotations = map[string]string{"revision": "next"}
+				}
+				w.Status.State.Raw, err = shootstate.MarshalMachineState(state)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := seed.Status().Update(ctx, w); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				changeProfile(c)
+			}
+			a = worker.Actuator{Seed: seed, Reader: duringAdoption(seed, func() error { return context.Canceled }), Actuator: rollout{seed: seed}}
+			if err := a.Restore(ctx, logr.Discard(), w, c); !errors.Is(err, context.Canceled) {
+				t.Fatalf("reached rollout before adopting restored machine: %v", err)
+			}
+			key := client.ObjectKey{Name: vm.Labels[workers.LabelKeyMachineDeploymentName], Namespace: namespace}
+			dep := &machine.MachineDeployment{}
+			if err := seed.Get(ctx, key, dep); err != nil {
+				t.Fatal(err)
+			}
+			if !dep.Spec.Paused && dep.Spec.Template.Spec.Class.Name != vm.Spec.Class.Name {
+				t.Fatal("existing deployment received a new class without a pause")
+			}
+			markRunning(t, seed, vm)
+			a.Reader = seed
+			if err := a.Restore(ctx, logr.Discard(), w, c); err != nil {
+				t.Fatal(err)
+			}
+			if err := seed.Get(ctx, key, dep); err != nil || dep.Spec.Paused {
+				t.Fatalf("left a provider-owned pause after adoption: %v", err)
+			}
+		})
+	}
+}
+
+func TestRestoreRetryStaleOperation(t *testing.T) {
+	for _, tc := range []string{"before-import", "operation", "snapshot", "generation", "deletion", "before-handoff"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			seed, w, c, vm := restoreFixture(t)
+			a := worker.Actuator{Seed: seed, Reader: seed, Actuator: rollout{seed: seed}}
+			change := func() error {
+				current := &ext.Worker{}
+				if err := seed.Get(ctx, client.ObjectKeyFromObject(w), current); err != nil {
+					return err
+				}
+				switch tc {
+				case "generation":
+					current.Generation++
+				case "deletion":
+					current.Finalizers = []string{"example.org/hold"}
+					if err := seed.Update(ctx, current); err != nil {
+						return err
+					}
+					return seed.Delete(ctx, current)
+				case "snapshot":
+					current.Status.State = nil
+					return seed.Status().Update(ctx, current)
+				default:
+					current.Annotations[constants.GardenerOperation] = constants.GardenerOperationMigrate
+				}
+				return seed.Update(ctx, current)
+			}
+			if tc == "before-import" {
+				if err := change(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if tc == "before-handoff" {
+					if err := a.Restore(ctx, logr.Discard(), w, c); err != nil {
+						t.Fatal(err)
+					}
+				}
+				changeProfile(c)
+				a.Reader = duringAdoption(seed, func() error { markRunning(t, seed, vm); return change() })
+			}
+			err := a.Restore(ctx, logr.Discard(), w, c)
+			if err == nil || errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("expected a stale restore to stop before reconciliation: %v", err)
+			}
+			key := client.ObjectKey{Name: vm.Labels[workers.LabelKeyMachineDeploymentName], Namespace: namespace}
+			dep := &machine.MachineDeployment{}
+			err = seed.Get(ctx, key, dep)
+			if tc == "before-import" {
+				if !apierrors.IsNotFound(err) {
+					t.Fatalf("imported a deployment for an obsolete operation: %v", err)
+				}
+			} else if tc != "before-handoff" && (err != nil || !dep.Spec.Paused) {
+				t.Fatalf("stale restore released the deployment pause: %v", err)
 			}
 		})
 	}

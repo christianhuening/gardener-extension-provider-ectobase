@@ -22,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -66,7 +67,7 @@ func (p workerPool) migrate(ctx context.Context, t *testing.T, w activeWorker) m
 }
 
 // Each target uses a fresh seed API, extension and pair of MCM processes.
-func (m migration) startTarget(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) (workerPool, activeWorker, func()) {
+func (m migration) prepareTarget(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) (workerPool, activeWorker, *rest.Config) {
 	t.Helper()
 	seed, config := startSeed(t, false)
 	_, port, hook := startExtension(t, seed, config, runTargetExtension(t.TempDir()))
@@ -93,14 +94,17 @@ func (m migration) startTarget(ctx context.Context, t *testing.T, c tenant, shoo
 	prior := m.original
 	prior.worker, prior.class, prior.classOSSecret = restored, class, osData
 	pool.registerNode = nodeRegistration(t, seed, shootAPI, shootConfig, c, infra)
-	return pool, prior, startMCM(t, seed, config, shootConfig)
+	return pool, prior, config
 }
 
 func (m migration) restoreAndRoll(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) migration {
 	t.Helper()
 	const updated = "registry.example.org/images/worker:after-move"
 	setWorkerImage(t, m.profile, updated)
-	pool, prior, stop := m.startTarget(ctx, t, c, shootAPI, shootConfig)
+	pool, prior, config := m.prepareTarget(ctx, t, c, shootAPI, shootConfig)
+	checkOrder := pool.watchReplacement(ctx, t, config, prior.worker)
+	stop := startMCM(t, pool.seed, config, shootConfig)
+	checkOrder()
 	deps := &machine.MachineDeploymentList{}
 	must(t, pool.seed.List(ctx, deps, client.InNamespace(shootNS)))
 	if len(deps.Items) != 1 {
@@ -114,9 +118,54 @@ func (m migration) restoreAndRoll(ctx context.Context, t *testing.T, c tenant, s
 	return pool.migrate(ctx, t, next)
 }
 
+// Watch from the list revision before starting MCM. A later VM read can
+// miss a replacement launched while the restored Machine was still Pending.
+func (p workerPool) watchReplacement(ctx context.Context, t *testing.T, config *rest.Config, original *machine.Machine) func() {
+	t.Helper()
+	cl, err := client.NewWithWatch(config, client.Options{Scheme: p.seed.Scheme()})
+	must(t, err)
+	before := &machine.MachineList{}
+	must(t, cl.List(ctx, before, client.InNamespace(shootNS)))
+	if len(before.Items) != 1 || before.Items[0].UID != original.UID || before.Items[0].Status.CurrentStatus.Phase == machine.MachineRunning {
+		t.Fatal("expected only the restored Machine awaiting adoption before MCM startup")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	t.Cleanup(cancel)
+	events, err := cl.Watch(ctx, &machine.MachineList{}, &client.ListOptions{Namespace: shootNS, Raw: &metav1.ListOptions{ResourceVersion: before.ResourceVersion}})
+	must(t, err)
+	t.Cleanup(events.Stop)
+	return func() {
+		t.Helper()
+		defer cancel()
+		running := false
+		for event := range events.ResultChan() {
+			if event.Type == watch.Bookmark {
+				continue
+			}
+			m, ok := event.Object.(*machine.Machine)
+			if !ok || event.Type == watch.Error {
+				t.Fatalf("unexpected Machine watch event %s", event.Type)
+			}
+			if m.UID != original.UID {
+				if !running || event.Type != watch.Added {
+					t.Fatalf("observed replacement %s before adoption or missed its creation", event.Type)
+				}
+				t.Log("Observed the restored Machine reach Running before the replacement was created")
+				return
+			}
+			if event.Type == watch.Deleted || m.DeletionTimestamp != nil || m.Spec.ProviderID != original.Spec.ProviderID {
+				t.Fatal("original Machine disappeared or changed identity before rollout")
+			}
+			running = m.Status.CurrentStatus.Phase == machine.MachineRunning
+		}
+		t.Fatalf("Machine watch ended before the replacement appeared: %v", ctx.Err())
+	}
+}
+
 func (m migration) restore(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) {
 	t.Helper()
-	pool, prior, _ := m.startTarget(ctx, t, c, shootAPI, shootConfig)
+	pool, prior, config := m.prepareTarget(ctx, t, c, shootAPI, shootConfig)
+	startMCM(t, pool.seed, config, shootConfig)
 	must(t, pool.component.Wait(ctx))
 	m.checkAdoption(ctx, t, pool, prior.worker.UID)
 	checkNoTokens(ctx, t, shootAPI)

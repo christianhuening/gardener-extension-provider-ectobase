@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/gardener/gardener/extensions/pkg/controller"
@@ -50,8 +49,9 @@ func (a Actuator) Restore(ctx context.Context, log logr.Logger, w *ext.Worker, c
 	if err != nil {
 		return fmt.Errorf("invalid Worker machine state: %w", err)
 	}
-	if w.Annotations[restoredSnapshot] != id {
-		cl := importClient{Client: a.Seed, state: state, id: id}
+	replay := w.Annotations[restoredSnapshot] == id
+	if !replay {
+		cl := importClient{Client: a.Seed, reader: a.Reader, state: state, id: id}
 		factory := Factory{Seed: a.Seed, Reader: a.Reader}
 		if err := genericactuator.RestoreWithoutReconcile(ctx, log, nil, cl, factory, w, c); err != nil {
 			return err
@@ -66,7 +66,10 @@ func (a Actuator) Restore(ctx context.Context, log logr.Logger, w *ext.Worker, c
 			return fmt.Errorf("starting MCM after snapshot import: %w", err)
 		}
 	}
-	if err := a.resumeRollouts(ctx, w, state, id); err != nil {
+	if err := a.resumeRollouts(ctx, w, state, id, replay && !controller.IsHibernated(c)); err != nil {
+		return err
+	}
+	if err := a.refreshImport(ctx, w, id); err != nil {
 		return err
 	}
 	return a.Actuator.Reconcile(ctx, log, w, c)
@@ -80,7 +83,26 @@ func (a Actuator) currentWorker(ctx context.Context, w *ext.Worker) (*ext.Worker
 	if live.UID != w.UID || live.Generation != w.Generation || live.DeletionTimestamp != nil {
 		return nil, fmt.Errorf("Worker changed during restore")
 	}
+	if live.Annotations[constants.GardenerOperation] != w.Annotations[constants.GardenerOperation] ||
+		(live.Status.State == nil) != (w.Status.State == nil) ||
+		(live.Status.State != nil && !bytes.Equal(live.Status.State.Raw, w.Status.State.Raw)) {
+		return nil, fmt.Errorf("Worker snapshot or operation changed during restore")
+	}
 	return live, nil
+}
+
+// The adoption wait can outlive an operation. Check the recorded import
+// again before releasing each pause and before returning to reconciliation.
+func (a Actuator) refreshImport(ctx context.Context, w *ext.Worker, id string) error {
+	live, err := a.currentWorker(ctx, w)
+	if err != nil {
+		return err
+	}
+	if live.Annotations[restoredSnapshot] != id {
+		return fmt.Errorf("Worker import changed during adoption")
+	}
+	*w = *live
+	return nil
 }
 
 // A health update may race the import. Retry against fresh status, but
@@ -90,9 +112,6 @@ func (a Actuator) recordImport(ctx context.Context, w *ext.Worker, id string) er
 		live, err := a.currentWorker(ctx, w)
 		if err != nil {
 			return err
-		}
-		if live.Status.State == nil || !bytes.Equal(live.Status.State.Raw, w.Status.State.Raw) || live.Annotations[constants.GardenerOperation] != w.Annotations[constants.GardenerOperation] {
-			return fmt.Errorf("Worker snapshot or operation changed during import")
 		}
 		patch := client.MergeFromWithOptions(live.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		metav1.SetMetaDataAnnotation(&live.ObjectMeta, restoredSnapshot, id)
@@ -104,34 +123,7 @@ func (a Actuator) recordImport(ctx context.Context, w *ext.Worker, id string) er
 	})
 }
 
-// A paused MachineDeployment is matched with its restored MachineSets by
-// MCM, but cannot begin a new rollout. Apply the pause on creation, before
-// Gardener scales MCM up, and never take over an operator's pause.
-type importClient struct {
-	client.Client
-	state *shootstate.MachineState
-	id    string
-}
-
-func (s importClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
-	if dep, ok := obj.(*machine.MachineDeployment); ok && s.needsAdoption(dep) {
-		dep.Spec.Paused = true
-		metav1.SetMetaDataAnnotation(&dep.ObjectMeta, adoptingSnapshot, s.id)
-	}
-	return s.Client.Create(ctx, obj, opts...)
-}
-
-func (s importClient) needsAdoption(dep *machine.MachineDeployment) bool {
-	saved := s.state.MachineDeployments[dep.Name]
-	if saved == nil || dep.Spec.Replicas == 0 || dep.Spec.Paused {
-		return false
-	}
-	return slices.ContainsFunc(saved.Machines, func(m machine.Machine) bool {
-		return m.Spec.ProviderID != "" && m.Spec.Class.Name != dep.Spec.Template.Spec.Class.Name
-	})
-}
-
-func (a Actuator) resumeRollouts(ctx context.Context, w *ext.Worker, state *shootstate.MachineState, id string) error {
+func (a Actuator) resumeRollouts(ctx context.Context, w *ext.Worker, state *shootstate.MachineState, id string, replay bool) error {
 	deps := &machine.MachineDeploymentList{}
 	if err := a.Reader.List(ctx, deps, client.InNamespace(w.Namespace)); err != nil {
 		return err
@@ -140,35 +132,40 @@ func (a Actuator) resumeRollouts(ctx context.Context, w *ext.Worker, state *shoo
 	expected := map[string]string{}
 	for i := range deps.Items {
 		dep := &deps.Items[i]
-		if dep.Annotations[adoptingSnapshot] != id {
+		saved := state.MachineDeployments[dep.Name]
+		if dep.Annotations[adoptingSnapshot] == id {
+			if saved == nil {
+				return fmt.Errorf("no snapshot for paused deployment %s", dep.Name)
+			}
+			paused = append(paused, dep)
+			if dep.Spec.Replicas == 0 {
+				continue
+			}
+		} else if !replay || saved == nil || dep.Spec.Paused || dep.Spec.Replicas == 0 {
 			continue
 		}
-		saved := state.MachineDeployments[dep.Name]
-		if saved == nil {
-			return fmt.Errorf("no snapshot for paused deployment %s", dep.Name)
-		}
-		paused = append(paused, dep)
+		// Even an initially unchanged pool may have a new class on retry.
+		// Wait before generic reconciliation can patch an unpaused deployment.
 		for _, m := range saved.Machines {
 			if m.Spec.ProviderID != "" {
 				expected[m.Name] = m.Spec.ProviderID
 			}
 		}
 	}
-	if len(paused) == 0 {
-		return nil
-	}
-	if err := a.waitForAdoption(ctx, w.Namespace, expected); err != nil {
-		return err
+	if len(expected) > 0 {
+		if err := a.waitForAdoption(ctx, w.Namespace, expected); err != nil {
+			return err
+		}
 	}
 	for _, dep := range paused {
-		if err := a.resume(ctx, dep, id); err != nil {
+		if err := a.resume(ctx, w, dep, id); err != nil {
 			return fmt.Errorf("resuming rollout of %s: %w", dep.Name, err)
 		}
 	}
 	return nil
 }
 
-func (a Actuator) resume(ctx context.Context, paused *machine.MachineDeployment, id string) error {
+func (a Actuator) resume(ctx context.Context, w *ext.Worker, paused *machine.MachineDeployment, id string) error {
 	// MCM updates the deployment's status during adoption. Never clear a
 	// different pause or patch a same-name replacement.
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -182,6 +179,9 @@ func (a Actuator) resume(ctx context.Context, paused *machine.MachineDeployment,
 		if live.Annotations[adoptingSnapshot] != id {
 			return nil
 		}
+		if err := a.refreshImport(ctx, w, id); err != nil {
+			return err
+		}
 		patch := client.MergeFromWithOptions(live.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		live.Spec.Paused = false
 		delete(live.Annotations, adoptingSnapshot)
@@ -190,7 +190,7 @@ func (a Actuator) resume(ctx context.Context, paused *machine.MachineDeployment,
 }
 
 // MCM imports Machines without status. It issues a bootstrap token before
-// looking up the existing VM, then revokes it on the transition to Running.
+// looking up the existing VM, then attempts revocation when it reaches Running.
 // Starting a replacement while the old Machine is Pending can bypass this.
 func (a Actuator) waitForAdoption(ctx context.Context, namespace string, expected map[string]string) error {
 	err := wait.PollUntilContextTimeout(ctx, time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
