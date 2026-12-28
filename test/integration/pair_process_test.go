@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	mcm "github.com/gardener/gardener/pkg/component/nodemanagement/machinecontrollermanager"
@@ -36,7 +37,7 @@ func startShoot(t *testing.T) (client.Client, *rest.Config) {
 	return c, cfg
 }
 
-func startController(t *testing.T, binary string, control, target *rest.Config, args []string) {
+func startController(t *testing.T, binary string, control, target *rest.Config, args []string) func() {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	must(t, err)
@@ -66,12 +67,14 @@ func startController(t *testing.T, binary string, control, target *rest.Config, 
 		cancel()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	stop := sync.OnceFunc(func() {
 		cancel()
 		if err := cmd.Wait(); err == nil || cmd.ProcessState == nil || cmd.ProcessState.Exited() {
 			t.Errorf("%s exited unexpectedly: %v", filepath.Base(binary), err)
 		}
 	})
+	t.Cleanup(stop)
+	return stop
 }
 
 func kubeconfig(t *testing.T, c *rest.Config) string {
@@ -90,7 +93,7 @@ func kubeconfig(t *testing.T, c *rest.Config) string {
 
 // Apply gardenlet's seed and Shoot roles and exercise the CLI emitted by the
 // extension. There is no resource manager to copy the Shoot resources here.
-func installMCM(t *testing.T, seed, target client.Client, seedConfig, targetConfig *rest.Config, port int, hook admission.MutatingWebhook) {
+func installMCM(t *testing.T, seed, target client.Client, port int, hook admission.MutatingWebhook) {
 	t.Helper()
 	ctx := t.Context()
 	const name = "machine-controller-manager"
@@ -107,19 +110,37 @@ func installMCM(t *testing.T, seed, target client.Client, seedConfig, targetConf
 	must(t, err)
 	patch := admitDeployment(t, port, hook, raw)
 	must(t, seed.Patch(ctx, dep, client.RawPatch(types.JSONPatchType, patch)))
+}
+
+// Envtest has no kubelet. Start fresh processes from the live Deployment
+// when gardenlet requests one replica and stop them once it reaches zero.
+func startMCM(t *testing.T, seed client.Client, seedConfig, targetConfig *rest.Config) func() {
+	t.Helper()
+	const name = "machine-controller-manager"
+	dep := &apps.Deployment{}
+	must(t, seed.Get(t.Context(), client.ObjectKey{Namespace: shootNS, Name: name}, dep))
+	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 1 {
+		t.Fatal("MCM must have one desired replica before start")
+	}
 	control := accountConfig(t, seedConfig, shootNS, name)
 	shoot := accountConfig(t, targetConfig, metav1.NamespaceSystem, name)
 	if len(dep.Spec.Template.Spec.Containers) != 2 {
 		t.Fatal("expected MCM and the provider")
 	}
+	var stopParent, stopProvider func()
 	for _, container := range dep.Spec.Template.Spec.Containers {
 		switch container.Name {
 		case name:
-			startController(t, os.Getenv("ECTOBASE_TEST_MCM"), control, shoot, container.Command[1:])
+			stopParent = startController(t, os.Getenv("ECTOBASE_TEST_MCM"), control, shoot, container.Command[1:])
 		case "machine-controller-manager-provider-ectobase":
-			startController(t, os.Getenv("ECTOBASE_TEST_DRIVER"), control, shoot, container.Args)
+			stopProvider = startController(t, os.Getenv("ECTOBASE_TEST_DRIVER"), control, shoot, container.Args)
 		default:
 			t.Fatalf("unexpected MCM container %s", container.Name)
 		}
 	}
+
+	if stopParent == nil || stopProvider == nil {
+		t.Fatal("missing parent MCM or provider")
+	}
+	return func() { stopProvider(); stopParent() }
 }

@@ -13,7 +13,7 @@ Use a non-production seed and a dedicated tenant. Start with one worker in one z
 
 ## Access boundaries
 
-Use the machine provider’s [central role](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/blob/52926d4e2ea8aa725b94d3d39b7416704b390b8d49420f5acb7bf2c5c7151875/example/central-rbac.yaml) and [the extension’s node role](../example/central-rbac.yaml). Replace `tenant-a` consistently. For existing Networks the machine role already grants `get`. Only for managed Networks add `create` and `delete` to its EVPN rule. Never let a tenant write NetworkLeases, grants or status. Store two separate registry pull Secrets in central if the OS disk and bootstrap disk both require credentials. Configure the volume provider’s `secretNamespaces` accordingly.
+Use the machine provider’s [central role](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/blob/cbfdbb52c5125eda1c24fb097d32831f13f8e2fbf2618c901417e20ed73df650/example/central-rbac.yaml) and [the extension’s node role](../example/central-rbac.yaml). Replace `tenant-a` consistently. For existing Networks the machine role already grants `get`. Only for managed Networks add `create` and `delete` to its EVPN rule. Never let a tenant write NetworkLeases, grants or status. Store two separate registry pull Secrets in central if the OS disk and bootstrap disk both require credentials. Configure the volume provider’s `secretNamespaces` accordingly.
 
 In the garden project namespace, use your secret manager to populate [the template](../example/credentials.yaml). Keep live values out of Git and logs.
 
@@ -56,6 +56,14 @@ mtu: 1450
 After initial reconciliation, preserve namespace, network name, class and ownership mode. The controller records the Network UID and refuses to replace or delete a successor. The MCM driver checks the UID before making disks and before requesting a VM. Central resolves the attachment by name. Reserve the name through worker removal to avoid a [replacement after the last UID check](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/issues/5). Managed networks carry the Shoot UID and are deleted after workers release their leases. Force deletion can leave resources. Inspect ownership before manual cleanup.
 
 Explicit worker zones restrict placement. An omitted list selects the region’s zones in profile order, excluding zones that mark the machine type or root volume type unavailable. Explicit lists containing an unavailable zone and pools without a compatible zone are rejected. Pin zones to keep placement stable if profile availability changes. Minimum and maximum replicas are split across them. Each deployment needs a positive rollout budget. If splitting leaves a zone with both limits at zero, it gets one surge replica or one unavailable replica if surge is forbidden. Size quotas for parallel zonal rollouts.
+
+After a scale-down, check the remaining Machines and their Central resources directly. The Worker can report success as soon as the desired replicas are available while MCM is still deleting the excess Machine. Wait for its Node, VM, disks and bootstrap tag to disappear before reusing capacity.
+
+## Hibernation and wake-up
+
+Hibernation removes the workers and their VM disks. Keep workload data on separate persistent storage. Allow time for Central to finish releasing the Machines and Volumes. [The machine provider](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/pull/8) uses a shared two-minute limit per delete call to avoid reporting normal finalization delays as failed operations. If a Worker reports a failed deletion, check Central finalizers, Volume holders and access to the private registry. Leave fencing and grant cleanup to Central.
+
+Check the seed MachineDeployment and MCM Deployment for zero desired replicas. The worker class, OS data and original Network should remain. On wake-up, verify a new Machine and provider ID, matching Node, Ready status and bootstrap token revocation. Keep provider-owned disk names reserved through cleanup. [Central resolves the disk names](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/issues/10) after the driver's final identity checks.
 
 ## Migration
 

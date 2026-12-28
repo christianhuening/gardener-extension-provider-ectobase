@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
-	github.com/christianhuening/machine-controller-manager-provider-ectobase v0.0.0-20261227231614-52926d4e2ea8
+	github.com/christianhuening/machine-controller-manager-provider-ectobase v0.0.0-20261228004634-cbfdbb52c512
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/ectobase/ectobase v0.0.0-20261227211157-759b039112af
 	github.com/ectobase/ectobase-provider-evpn v0.0.0-20261227193101-85ba538c0f3a

@@ -22,7 +22,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	seedfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -133,6 +135,12 @@ func TestWorkerClassesDriveEctobaseAcrossZones(t *testing.T) {
 		}
 		creds.Data["userData"] = secret.Data["userData"]
 		central := fake.NewSimpleClientset()
+		// The fake tracker omits the Central UID checked by the real driver.
+		central.PrependReactor("create", "volumes", func(a ktesting.Action) (bool, runtime.Object, error) {
+			disk := a.(ktesting.CreateAction).GetObject().(metav1.Object)
+			disk.SetUID(types.UID("uid-" + disk.GetName()))
+			return false, nil, nil
+		})
 		_, err = driver.WithClients(central, func(_ context.Context, namespace, name string) (*evpn.Network, error) {
 			return &evpn.Network{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: "net-uid"}, Status: evpn.NetworkStatus{VNI: 7, MTU: 1400, Conditions: []metav1.Condition{{Type: evpn.ConditionReady, Status: metav1.ConditionTrue}}}}, nil
 		}, registry{}).CreateMachine(ctx, &mcm.CreateMachineRequest{
