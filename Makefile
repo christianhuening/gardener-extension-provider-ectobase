@@ -1,7 +1,7 @@
 BINARY := provider-ectobase
 IMAGE ?= ghcr.io/christianhuening/gardener-extension-provider-ectobase:dev
 
-.PHONY: build test check image chart integration
+.PHONY: build test check image chart integration pair
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/$(BINARY) ./cmd/$(BINARY)
 
@@ -28,4 +28,7 @@ integration:
 	test -n "$(KUBEBUILDER_ASSETS)"
 	GARDENER_DIR="$$(go list -m -f '{{.Dir}}' github.com/gardener/gardener)" \
 	EVPN_DIR="$$(go list -m -f '{{.Dir}}' github.com/ectobase/ectobase-provider-evpn)" \
-	go test -race -count=1 -timeout=3m -v ./test/integration
+	go test -race -count=1 -timeout=3m -v -skip '^TestProviderPair$$' ./test/integration
+
+pair:
+	./hack/test-pair.sh

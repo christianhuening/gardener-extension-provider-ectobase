@@ -58,30 +58,16 @@ func accountConfig(t *testing.T, admin *rest.Config, namespace, name string) *re
 
 func testCloudNode(t *testing.T, seed client.Client, admin *rest.Config, n *evpn.Network, infra *ext.Infrastructure) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	ctx := t.Context()
 	create := func(obj client.Object) {
 		t.Helper()
 		if err := seed.Create(ctx, obj); err != nil {
 			t.Fatal(err)
 		}
 	}
-	applyManagedResource(t, seed, "extension-controlplane-shoot")
+	applyManagedResource(t, seed, seed, "extension-controlplane-shoot")
 	create(&core.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceSystem, Name: "cloud-controller-manager"}})
-	raw, err := os.ReadFile("../../example/central-rbac.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(bytes.ReplaceAll(raw, []byte("tenant-a"), []byte(n.Namespace))), 1024)
-	for {
-		obj := &unstructured.Unstructured{}
-		if err := decoder.Decode(obj); err == io.EOF {
-			break
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		create(obj)
-	}
+	installTenantRole(t, seed, "../../example/central-rbac.yaml", n.Namespace)
 	central, err := manager.CentralClient(accountConfig(t, admin, n.Namespace, "gardener-nodes"))
 	if err != nil {
 		t.Fatal(err)
@@ -94,9 +80,16 @@ func testCloudNode(t *testing.T, seed client.Client, admin *rest.Config, n *evpn
 		provider.UIDLabel: "original-uid", provider.MachineLabel: "worker-1", provider.RegionLabel: "lab", provider.ZoneLabel: "lab-a", provider.ClusterLabel: "shoot-a"}},
 		Spec: compute.MachineSpec{MachineClassRef: compute.LocalObjectReference{Name: "small"}, Interfaces: []compute.MachineInterface{{Name: "net0", Attachment: compute.NetworkAttachmentSource{ClassName: "evpn", Ref: &compute.TypedObjectReference{APIGroup: evpn.GroupVersion.Group, Kind: "Network", Name: n.Name}}}}}}
 	create(vm)
+	initializeNode(t, seed, seed, shoot, central, n, vm, infra)
+}
+
+func initializeNode(t *testing.T, target, api client.Client, shoot kubernetes.Interface, central client.Client, n *evpn.Network, vm *compute.Machine, infra *ext.Infrastructure) *core.Node {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	lease := &evpn.NetworkLease{ObjectMeta: metav1.ObjectMeta{Namespace: n.Namespace, Name: string(vm.UID) + ".net0." + n.Name, OwnerReferences: []metav1.OwnerReference{{APIVersion: evpn.GroupVersion.String(), Kind: "Network", Name: n.Name, UID: n.UID}}},
 		Spec: evpn.NetworkLeaseSpec{IP: "10.12.0.9", MAC: "02:11:33:44:55:66", Machine: vm.Name, MachineID: string(vm.UID), Network: n.Name, Interface: "net0"}}
-	create(lease)
+	must(t, api.Create(ctx, lease))
 	if err := central.Delete(ctx, lease); !apierrors.IsForbidden(err) {
 		t.Fatalf("expected a read-only lease reader, got %v", err)
 	}
@@ -109,17 +102,17 @@ func testCloudNode(t *testing.T, seed client.Client, admin *rest.Config, n *evpn
 	}
 	cloudProvider := cloud.New(central, "shoot-a", status)
 	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: vm.Name}, Spec: core.NodeSpec{Taints: []core.Taint{{Key: "node.cloudprovider.kubernetes.io/uninitialized", Value: "true", Effect: core.TaintEffectNoSchedule}}}}
-	create(node)
+	must(t, target.Create(ctx, node))
 	if _, err := cloudProvider.InstanceMetadata(ctx, node); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- cloudProvider.Run(ctx, shoot) }()
-	err = wait.PollUntilContextTimeout(ctx, 150*time.Millisecond, 12*time.Second, true, func(ctx context.Context) (bool, error) {
-		if err := seed.Get(ctx, client.ObjectKeyFromObject(node), node); err != nil {
+	err := wait.PollUntilContextTimeout(ctx, 150*time.Millisecond, 12*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := target.Get(ctx, client.ObjectKeyFromObject(node), node); err != nil {
 			return false, err
 		}
-		return node.Spec.ProviderID == provider.ID(n.Namespace, vm.Name, "original-uid") && node.Labels[core.LabelTopologyZone] == "lab-a" &&
+		return node.Spec.ProviderID == provider.ID(n.Namespace, vm.Name, vm.Labels[provider.UIDLabel]) && node.Labels[core.LabelTopologyZone] == "lab-a" &&
 			slices.Contains(node.Status.Addresses, core.NodeAddress{Type: core.NodeInternalIP, Address: lease.Spec.IP}) &&
 			!slices.ContainsFunc(node.Spec.Taints, func(taint core.Taint) bool { return taint.Key == "node.cloudprovider.kubernetes.io/uninitialized" }), nil
 	})
@@ -129,5 +122,26 @@ func testCloudNode(t *testing.T, seed client.Client, admin *rest.Config, n *evpn
 	}
 	if err != nil {
 		t.Fatalf("node initialization failed: %v, id %q, addresses %v, taints %v", err, node.Spec.ProviderID, node.Status.Addresses, node.Spec.Taints)
+	}
+	return node
+}
+
+func installTenantRole(t *testing.T, api client.Client, filename, namespace string) {
+	t.Helper()
+	raw, err := os.ReadFile(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(bytes.ReplaceAll(raw, []byte("tenant-a"), []byte(namespace))), 1024)
+	for {
+		obj := &unstructured.Unstructured{}
+		if err := decoder.Decode(obj); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if err := api.Create(t.Context(), obj); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

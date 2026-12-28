@@ -18,7 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-func testAdmission(t *testing.T, port int, hook registration.MutatingWebhook) {
+func admitDeployment(t *testing.T, port int, hook registration.MutatingWebhook, deployment []byte) []byte {
 	t.Helper()
 	ca := x509.NewCertPool()
 	if !ca.AppendCertsFromPEM(hook.ClientConfig.CABundle) {
@@ -32,7 +32,7 @@ func testAdmission(t *testing.T, port int, hook registration.MutatingWebhook) {
 		UID: "test", Name: "machine-controller-manager", Namespace: shootNS, Operation: admission.Create,
 		Kind:     metav1.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"},
 		Resource: metav1.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
-		Object:   runtime.RawExtension{Raw: []byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"machine-controller-manager","namespace":"shoot--demo--test"},"spec":{"template":{"spec":{"containers":[{"name":"machine-controller-manager","image":"mcm"}]}}}}`)},
+		Object:   runtime.RawExtension{Raw: deployment},
 	}}
 	data, err := json.Marshal(req)
 	if err != nil {
@@ -50,4 +50,5 @@ func testAdmission(t *testing.T, port int, hook registration.MutatingWebhook) {
 	if reply.Response == nil || !reply.Response.Allowed || reply.Response.UID != "test" || !bytes.Contains(reply.Response.Patch, []byte("registry.example.org/mcm:v1")) {
 		t.Fatalf("expected MCM patch: %+v", reply.Response)
 	}
+	return reply.Response.Patch
 }

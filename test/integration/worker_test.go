@@ -3,6 +3,7 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -28,7 +29,7 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-func exampleCluster(t *testing.T) (*ext.Cluster, *garden.Shoot, *garden.CloudProfile) {
+func exampleCluster(t *testing.T) (*garden.Shoot, *garden.CloudProfile) {
 	t.Helper()
 	var shoot garden.Shoot
 	var profile garden.CloudProfile
@@ -46,6 +47,11 @@ func exampleCluster(t *testing.T) (*ext.Cluster, *garden.Shoot, *garden.CloudPro
 	shoot.Status.TechnicalID = shootNS
 	// Hibernation lets the real Gardener actuator converge with zero live Nodes.
 	shoot.Spec.Hibernation = &garden.Hibernation{Enabled: new(true)}
+	return &shoot, &profile
+}
+
+func clusterResource(t *testing.T, shoot *garden.Shoot, profile *garden.CloudProfile) *ext.Cluster {
+	t.Helper()
 	raw := func(obj any) runtime.RawExtension {
 		b, err := json.Marshal(obj)
 		if err != nil {
@@ -53,27 +59,13 @@ func exampleCluster(t *testing.T) (*ext.Cluster, *garden.Shoot, *garden.CloudPro
 		}
 		return runtime.RawExtension{Raw: b}
 	}
-	return &ext.Cluster{ObjectMeta: metav1.ObjectMeta{Name: shootNS}, Spec: ext.ClusterSpec{Shoot: raw(&shoot), CloudProfile: raw(&profile)}}, &shoot, &profile
+	return &ext.Cluster{ObjectMeta: metav1.ObjectMeta{Name: shootNS}, Spec: ext.ClusterSpec{Shoot: raw(shoot), CloudProfile: raw(profile)}}
 }
 
 func testWorker(t *testing.T, c client.Client, restricted *rest.Config, shoot *garden.Shoot, profile *garden.CloudProfile, infra *ext.Infrastructure) {
 	t.Helper()
 	ctx := t.Context()
-	secret := &core.Secret{ObjectMeta: metav1.ObjectMeta{Name: "os-data", Namespace: shootNS}, Data: map[string][]byte{ext.OperatingSystemConfigSecretDataKey: []byte("#cloud-config\n# <<MACHINE_NAME>>")}}
-	if err := c.Create(ctx, secret); err != nil {
-		t.Fatal(err)
-	}
-	component := gardenworker.New(logr.Discard(), c, &gardenworker.Values{
-		Name: shoot.Name, Namespace: shootNS, Type: shoot.Spec.Provider.Type, Region: shoot.Spec.Region,
-		Workers: shoot.Spec.Provider.Workers, MachineTypes: profile.Spec.MachineTypes, InfrastructureProviderStatus: infra.Status.ProviderStatus,
-		KubernetesVersion: semver.MustParse(shoot.Spec.Kubernetes.Version),
-		WorkerPoolNameToOperatingSystemConfigsMap: map[string]*osc.OperatingSystemConfigs{
-			"cpu": {Init: osc.Data{SecretName: &secret.Name, GardenerNodeAgentSecretName: "agent-cpu"}},
-		},
-	}, 100*time.Millisecond, time.Second, 15*time.Second)
-	if err := component.Deploy(ctx); err != nil {
-		t.Fatal(err)
-	}
+	component, secret := deployWorker(t, c, shoot, profile, infra, []byte("#cloud-config\n# <<MACHINE_NAME>>"))
 	w := &ext.Worker{}
 	if err := wait.PollUntilContextTimeout(ctx, 150*time.Millisecond, 20*time.Second, true, func(ctx context.Context) (bool, error) {
 		if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: shoot.Name}, w); err != nil {
@@ -90,20 +82,7 @@ func testWorker(t *testing.T, c client.Client, restricted *rest.Config, shoot *g
 	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: w.Status.MachineDeployments[0].Name}, deployment); err != nil {
 		t.Fatal(err)
 	}
-	class := &machine.MachineClass{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: deployment.Spec.Template.Spec.Class.Name}, class); err != nil {
-		t.Fatal(err)
-	}
-	if class.Provider != "ectobase" || class.SecretRef == nil || class.CredentialsSecretRef == nil || *class.CredentialsSecretRef != infra.Spec.SecretRef {
-		t.Fatal("wrong class or secret references")
-	}
-	data := &core.Secret{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: class.SecretRef.Name}, data); err != nil {
-		t.Fatal(err)
-	}
-	if len(data.Data) != 1 || string(data.Data["userData"]) != string(secret.Data[ext.OperatingSystemConfigSecretDataKey]) {
-		t.Fatal("init data lost or mixed with credentials")
-	}
+	class, data := checkClass(t, c, deployment.Spec.Template.Spec.Class.Name, secret, infra.Spec.SecretRef)
 	mcm := &apps.Deployment{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: "machine-controller-manager"}, mcm); err != nil {
 		t.Fatal(err)
@@ -151,4 +130,46 @@ func testWorker(t *testing.T, c client.Client, restricted *rest.Config, shoot *g
 			t.Errorf("expected removal of %T: %v", obj, err)
 		}
 	}
+}
+
+func deployWorker(t *testing.T, c client.Client, shoot *garden.Shoot, profile *garden.CloudProfile, infra *ext.Infrastructure, data []byte) (gardenworker.Interface, *core.Secret) {
+	t.Helper()
+	ctx := t.Context()
+	secret := &core.Secret{ObjectMeta: metav1.ObjectMeta{Name: "os-data", Namespace: shootNS}, Data: map[string][]byte{ext.OperatingSystemConfigSecretDataKey: data}}
+	if err := c.Create(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	component := gardenworker.New(logr.Discard(), c, &gardenworker.Values{
+		Name: shoot.Name, Namespace: shootNS, Type: shoot.Spec.Provider.Type, Region: shoot.Spec.Region,
+		Workers: shoot.Spec.Provider.Workers, MachineTypes: profile.Spec.MachineTypes, InfrastructureProviderStatus: infra.Status.ProviderStatus,
+		KubernetesVersion: semver.MustParse(shoot.Spec.Kubernetes.Version),
+		WorkerPoolNameToOperatingSystemConfigsMap: map[string]*osc.OperatingSystemConfigs{
+			"cpu": {Init: osc.Data{SecretName: &secret.Name, GardenerNodeAgentSecretName: "agent-cpu"}},
+		},
+	}, 250*time.Millisecond, time.Second, 2*time.Minute)
+	if err := component.Deploy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return component, secret
+}
+
+func checkClass(t *testing.T, c client.Client, name string, source *core.Secret, credentials core.SecretReference) (*machine.MachineClass, *core.Secret) {
+	t.Helper()
+	ctx := t.Context()
+	class := &machine.MachineClass{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: name}, class); err != nil {
+		t.Fatal(err)
+	}
+	if class.Provider != "ectobase" || class.SecretRef == nil || class.CredentialsSecretRef == nil || *class.CredentialsSecretRef != credentials ||
+		class.SecretRef.Namespace != shootNS || class.SecretRef.Name == credentials.Name {
+		t.Fatal("wrong class or secret references")
+	}
+	data := &core.Secret{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: class.SecretRef.Name}, data); err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Data) != 1 || len(data.Data["userData"]) == 0 || !bytes.Equal(data.Data["userData"], source.Data[ext.OperatingSystemConfigSecretDataKey]) {
+		t.Fatal("init data lost or mixed with credentials")
+	}
+	return class, data
 }
