@@ -71,13 +71,14 @@ func (a Actuator) Restore(ctx context.Context, log logr.Logger, w *ext.Worker, c
 			return fmt.Errorf("starting MCM after snapshot import: %w", err)
 		}
 	}
-	if err := a.resumeRollouts(ctx, w, c, state, id, replay); err != nil {
+	target, err := a.resumeRollouts(ctx, w, c, state, id, replay)
+	if err != nil {
 		return err
 	}
-	if err := a.refreshImport(ctx, w, c, id); err != nil {
+	if err := a.confirmImport(ctx, w, target, id); err != nil {
 		return err
 	}
-	return a.Actuator.Reconcile(ctx, log, w, c)
+	return a.Actuator.Reconcile(ctx, log, w, target)
 }
 
 func (a Actuator) currentWorker(ctx context.Context, w *ext.Worker) (*ext.Worker, error) {
@@ -96,30 +97,46 @@ func (a Actuator) currentWorker(ctx context.Context, w *ext.Worker) (*ext.Worker
 	return live, nil
 }
 
-// The adoption wait can outlive an operation. Check the recorded import
-// again before releasing each pause and before returning to reconciliation.
-func (a Actuator) refreshImport(ctx context.Context, w *ext.Worker, c *controller.Cluster, id string) error {
-	// Gardenlet can refresh the CloudProfile independently of the Worker.
-	// Ignore unrelated Shoot status updates while MCM is adopting a VM.
+// Gardenlet may update the CloudProfile independently of the Worker.
+// Read the latest mapping for this operation. A replacement of any of
+// the objects or a new operation must be handled by a new reconciliation.
+func (a Actuator) currentImport(ctx context.Context, w *ext.Worker, c *controller.Cluster, id string) (*controller.Cluster, error) {
 	cluster, err := controller.GetCluster(ctx, a.Reader, w.Namespace)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if cluster.ObjectMeta.UID != c.ObjectMeta.UID || cluster.ObjectMeta.DeletionTimestamp != nil ||
-		cluster.Shoot == nil || cluster.Shoot.UID != c.Shoot.UID || controller.IsHibernationEnabled(cluster) != controller.IsHibernationEnabled(c) {
-		return fmt.Errorf("Shoot changed during restore")
+		cluster.Shoot == nil || cluster.Shoot.UID != c.Shoot.UID ||
+		controller.IsHibernationEnabled(cluster) != controller.IsHibernationEnabled(c) ||
+		controller.IsHibernated(cluster) != controller.IsHibernated(c) {
+		return nil, fmt.Errorf("Shoot changed during restore")
 	}
-	if cluster.CloudProfile == nil || !equality.Semantic.DeepEqual(cluster.CloudProfile.Spec, c.CloudProfile.Spec) {
-		return fmt.Errorf("CloudProfile changed during restore")
+	if cluster.CloudProfile == nil || cluster.CloudProfile.Name != c.CloudProfile.Name || cluster.CloudProfile.UID != c.CloudProfile.UID {
+		return nil, fmt.Errorf("CloudProfile replaced during restore")
 	}
 	live, err := a.currentWorker(ctx, w)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if live.Annotations[restoredSnapshot] != id {
-		return fmt.Errorf("Worker import changed during adoption")
+		return nil, fmt.Errorf("Worker import changed during adoption")
 	}
 	*w = *live
+	target := *c
+	target.CloudProfile = cluster.CloudProfile
+	return &target, nil
+}
+
+// After staging, both the unpause and normal reconciliation must use
+// exactly the profile for which the new classes were prepared.
+func (a Actuator) confirmImport(ctx context.Context, w *ext.Worker, target *controller.Cluster, id string) error {
+	current, err := a.currentImport(ctx, w, target, id)
+	if err != nil {
+		return err
+	}
+	if !equality.Semantic.DeepEqual(current.CloudProfile.Spec, target.CloudProfile.Spec) {
+		return fmt.Errorf("CloudProfile changed while staging rollout")
+	}
 	return nil
 }
 
@@ -141,10 +158,10 @@ func (a Actuator) recordImport(ctx context.Context, w *ext.Worker, id string) er
 	})
 }
 
-func (a Actuator) resumeRollouts(ctx context.Context, w *ext.Worker, c *controller.Cluster, state *shootstate.MachineState, id string, replay bool) error {
+func (a Actuator) resumeRollouts(ctx context.Context, w *ext.Worker, c *controller.Cluster, state *shootstate.MachineState, id string, replay bool) (*controller.Cluster, error) {
 	deps := &machine.MachineDeploymentList{}
 	if err := a.Reader.List(ctx, deps, client.InNamespace(w.Namespace)); err != nil {
-		return err
+		return nil, err
 	}
 	var paused []*machine.MachineDeployment
 	expected := map[string]string{}
@@ -153,44 +170,50 @@ func (a Actuator) resumeRollouts(ctx context.Context, w *ext.Worker, c *controll
 		saved := state.MachineDeployments[dep.Name]
 		if dep.Annotations[adoptingSnapshot] == id {
 			if saved == nil {
-				return fmt.Errorf("no snapshot for paused deployment %s", dep.Name)
+				return nil, fmt.Errorf("no snapshot for paused deployment %s", dep.Name)
 			}
 			paused = append(paused, dep)
-			if dep.Spec.Replicas == 0 {
-				continue
-			}
-		} else if !replay || controller.IsHibernated(c) || saved == nil || dep.Spec.Paused || dep.Spec.Replicas == 0 {
+		} else if dep.Spec.Paused || saved == nil {
 			continue
 		}
-		// Even an initially unchanged pool may have a new class on retry.
-		// Wait before generic reconciliation can patch an unpaused deployment.
+		if dep.Spec.Replicas == 0 || controller.IsHibernated(c) {
+			continue
+		}
 		for _, m := range saved.Machines {
 			if m.Spec.ProviderID != "" {
 				expected[m.Name] = m.Spec.ProviderID
 			}
 		}
 	}
-	if len(expected) > 0 {
+	target, err := a.currentImport(ctx, w, c, id)
+	if err != nil {
+		return nil, err
+	}
+	// Another pool can also need an updated image by the time adoption
+	// finishes. Wait for all active pools before applying a changed profile.
+	changed := !equality.Semantic.DeepEqual(target.CloudProfile.Spec, c.CloudProfile.Spec)
+	if len(expected) > 0 && (replay || changed || len(paused) > 0) {
 		if err := a.waitForAdoption(ctx, w.Namespace, expected); err != nil {
-			return err
+			return nil, err
+		}
+		target, err = a.currentImport(ctx, w, c, id)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if len(paused) == 0 {
-		return nil
+		return target, nil
 	}
-	if err := a.refreshImport(ctx, w, c, id); err != nil {
-		return err
-	}
-	targets, err := a.stageRollouts(ctx, w, c, paused)
+	classes, err := a.stageRollouts(ctx, w, target, paused)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, dep := range paused {
-		if err := a.resume(ctx, w, c, dep, id, targets[dep.Name]); err != nil {
-			return fmt.Errorf("resuming rollout of %s: %w", dep.Name, err)
+		if err := a.resume(ctx, w, target, dep, id, classes[dep.Name]); err != nil {
+			return nil, fmt.Errorf("resuming rollout of %s: %w", dep.Name, err)
 		}
 	}
-	return nil
+	return target, nil
 }
 
 // The checkpoint describes the source snapshot. The target CloudProfile
@@ -235,7 +258,7 @@ func (a Actuator) resume(ctx context.Context, w *ext.Worker, c *controller.Clust
 		if live.Annotations[adoptingSnapshot] != id {
 			return nil
 		}
-		if err := a.refreshImport(ctx, w, c, id); err != nil {
+		if err := a.confirmImport(ctx, w, c, id); err != nil {
 			return err
 		}
 		patch := client.MergeFromWithOptions(live.DeepCopy(), client.MergeFromWithOptimisticLock{})

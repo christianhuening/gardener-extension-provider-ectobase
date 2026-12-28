@@ -34,8 +34,9 @@ import (
 // model a controller restart after MCM has removed the old Machine.
 type rollout struct {
 	workers.Actuator
-	seed   client.Client
-	result error
+	seed     client.Client
+	result   error
+	received **garden.CloudProfile
 }
 
 func (r rollout) Restore(ctx context.Context, log logr.Logger, w *ext.Worker, c *controller.Cluster) error {
@@ -45,7 +46,10 @@ func (r rollout) Restore(ctx context.Context, log logr.Logger, w *ext.Worker, c 
 	return r.Reconcile(ctx, log, w, c)
 }
 
-func (r rollout) Reconcile(context.Context, logr.Logger, *ext.Worker, *controller.Cluster) error {
+func (r rollout) Reconcile(_ context.Context, _ logr.Logger, _ *ext.Worker, c *controller.Cluster) error {
+	if r.received != nil {
+		*r.received = c.CloudProfile
+	}
 	return r.result
 }
 
@@ -512,7 +516,7 @@ func TestRestoreRetryChangedProfile(t *testing.T) {
 }
 
 func TestRestoreRetryStaleOperation(t *testing.T) {
-	for _, tc := range []string{"before-import", "operation", "snapshot", "generation", "deletion", "before-handoff", "profile"} {
+	for _, tc := range []string{"before-import", "operation", "snapshot", "generation", "deletion", "before-handoff", "different-profile-owner"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
@@ -525,7 +529,8 @@ func TestRestoreRetryStaleOperation(t *testing.T) {
 					return err
 				}
 				switch tc {
-				case "profile":
+				case "different-profile-owner":
+					original.UID = "replaced"
 					return extensions.SyncClusterResourceToSeed(ctx, seed, namespace, c.Shoot, original, nil)
 				case "generation":
 					current.Generation++
@@ -656,6 +661,66 @@ func TestRestoreRetryPausedProfile(t *testing.T) {
 			}
 			if !released || !errors.Is(err, interrupted) || live.Spec.Paused || live.Spec.Template.Spec.Class.Name != desired {
 				t.Fatalf("released obsolete class %s, expected %s at handoff: %v", live.Spec.Template.Spec.Class.Name, desired, err)
+			}
+		})
+	}
+}
+
+// A changed image can be processed in this restore without failing the
+// Worker. A second change while staging must leave the deployment paused.
+func TestRestoreRetryLiveProfile(t *testing.T) {
+	for _, tc := range []string{"during-adoption", "during-staging"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			seed, w, c, vm := restoreFixture(t)
+			changeProfile(t, seed, c)
+			fresh := *c
+			fresh.CloudProfile = c.CloudProfile.DeepCopy()
+			cfg := fresh.CloudProfile.Spec.ProviderConfig
+			cfg.Raw = bytes.ReplaceAll(cfg.Raw, []byte("linux:next"), []byte("linux:current"))
+			d, err := (worker.Factory{Seed: seed}).WorkerDelegate(ctx, w, &fresh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deployments, err := d.GenerateMachineDeployments(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := client.ObjectKey{Namespace: namespace, Name: vm.Labels[workers.LabelKeyMachineDeploymentName]}
+			target := deployments.FindByName(key.Name).ClassName
+			reader := duringAdoption(seed, func() error {
+				markRunning(t, seed, vm)
+				return extensions.SyncClusterResourceToSeed(ctx, seed, namespace, c.Shoot, fresh.CloudProfile, nil)
+			})
+			var received *garden.CloudProfile
+			changed := false
+			writer := interceptor.NewClient(seed.(client.WithWatch), interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if err := cl.Create(ctx, obj, opts...); err != nil {
+						return err
+					}
+					if class, ok := obj.(*machine.MachineClass); ok && class.Name == target && tc == "during-staging" {
+						changed = true
+						return extensions.SyncClusterResourceToSeed(ctx, seed, namespace, c.Shoot, c.CloudProfile, nil)
+					}
+					return nil
+				},
+			})
+			a := worker.Actuator{Seed: writer, Reader: reader, Actuator: rollout{seed: seed, received: &received}}
+			err = a.Restore(ctx, logr.Discard(), w, c)
+			live := &machine.MachineDeployment{}
+			if e := seed.Get(ctx, key, live); e != nil {
+				t.Fatal(e)
+			}
+			if tc == "during-staging" {
+				if !changed || err == nil || !live.Spec.Paused || received != nil {
+					t.Fatalf("expected a stale staged profile to block rollout: %v", err)
+				}
+				return
+			}
+			if err != nil || live.Spec.Paused || live.Spec.Template.Spec.Class.Name != target || received == nil || !bytes.Equal(received.Spec.ProviderConfig.Raw, cfg.Raw) {
+				t.Fatalf("expected adoption and handoff with the current profile: %v", err)
 			}
 		})
 	}

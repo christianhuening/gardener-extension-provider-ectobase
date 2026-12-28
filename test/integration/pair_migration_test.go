@@ -100,17 +100,34 @@ func (m migration) prepareTarget(ctx context.Context, t *testing.T, c tenant, sh
 func (m migration) restoreAndRoll(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) migration {
 	t.Helper()
 	const updated = "registry.example.org/images/worker:after-move"
-	setWorkerImage(t, m.profile, updated)
+	setWorkerImage(t, m.profile, "registry.example.org/images/worker:interim")
 	pool, prior, config := m.prepareTarget(ctx, t, c, shootAPI, shootConfig)
-	checkOrder := pool.watchReplacement(ctx, t, config, prior.worker)
+
+	// Hold off starting the MCM processes until the seed has a newer image.
+	// The pending Machine must be adopted before that image can roll out.
+	held := &machine.MachineDeploymentList{}
+	must(t, pool.seed.List(ctx, held, client.InNamespace(shootNS)))
+	if len(held.Items) != 1 || !held.Items[0].Spec.Paused || held.Items[0].Spec.Template.Spec.Class.Name == prior.worker.Spec.Class.Name {
+		t.Fatal("expected a paused deployment for the interim image")
+	}
+	interim := held.Items[0].Spec.Template.Spec.Class.Name
+	class, osData := checkClass(t, pool.seed, interim, pool.sourceOSConfig, pool.credentials)
+
+	cluster := &ext.Cluster{}
+	must(t, pool.seed.Get(ctx, client.ObjectKey{Name: shootNS}, cluster))
+	setWorkerImage(t, m.profile, updated)
+	raw, err := json.Marshal(m.profile)
+	must(t, err)
+	cluster.Spec.CloudProfile.Raw = raw
+	must(t, pool.seed.Update(ctx, cluster))
+	t.Log("Updated the target CloudProfile a second time with the original Machine pending")
+
+	checkOrder := pool.watchReplacement(ctx, t, config, prior.worker, interim)
 	stop := startMCM(t, pool.seed, config, shootConfig)
 	checkOrder()
-	deps := &machine.MachineDeploymentList{}
-	must(t, pool.seed.List(ctx, deps, client.InNamespace(shootNS)))
-	if len(deps.Items) != 1 {
-		t.Fatalf("expected one restored deployment, got %d", len(deps.Items))
-	}
-	next := pool.waitRollout(ctx, t, prior, updated, deps.Items[0].UID)
+	next := pool.waitRollout(ctx, t, prior, updated, held.Items[0].UID)
+	pool.checkClassRemoved(ctx, t, class, osData)
+	t.Log("The first replacement used the newest root image and retired the interim class without booting it")
 	c.checkBootstrap(t, string(prior.worker.UID), http.StatusNotFound)
 	checkNoTokens(ctx, t, shootAPI)
 	stop()
@@ -120,7 +137,7 @@ func (m migration) restoreAndRoll(ctx context.Context, t *testing.T, c tenant, s
 
 // Watch from the list revision before starting MCM. A later VM read can
 // miss a replacement launched while the restored Machine was still Pending.
-func (p workerPool) watchReplacement(ctx context.Context, t *testing.T, config *rest.Config, original *machine.Machine) func() {
+func (p workerPool) watchReplacement(ctx context.Context, t *testing.T, config *rest.Config, original *machine.Machine, interim string) func() {
 	t.Helper()
 	cl, err := client.NewWithWatch(config, client.Options{Scheme: p.seed.Scheme()})
 	must(t, err)
@@ -147,6 +164,9 @@ func (p workerPool) watchReplacement(ctx context.Context, t *testing.T, config *
 				t.Fatalf("unexpected Machine watch event %s", event.Type)
 			}
 			if m.UID != original.UID {
+				if m.Spec.Class.Name == interim {
+					t.Fatal("MCM launched the interim image after the profile changed")
+				}
 				if !running || event.Type != watch.Added {
 					t.Fatalf("observed replacement %s before adoption or missed its creation", event.Type)
 				}
