@@ -16,13 +16,14 @@ import (
 	"testing"
 
 	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
-	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
+	evpncontroller "github.com/ectobase/ectobase-provider-evpn/pkg/controller"
+	runtimeapi "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	storage "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/sim"
 	registryserver "github.com/google/go-containerregistry/pkg/registry"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
@@ -50,7 +51,7 @@ func startCentral(ctx context.Context, t *testing.T) tenant {
 			}
 		})
 	}
-	env, err := sim.Start(ctx, sim.Options{Cells: 1, HostsPerCell: 1, Dir: dir})
+	env, err := sim.Start(ctx, sim.Options{Cells: 1, HostsPerCell: 1, Dir: dir, Networks: []sim.Network{evpnPlugin()}})
 	must(t, err)
 	t.Cleanup(func() {
 		if err := env.Stop(); err != nil {
@@ -58,12 +59,11 @@ func startCentral(ctx context.Context, t *testing.T) tenant {
 		}
 	})
 	cfg := env.Central().Config()
-	_, err = envtest.InstallCRDs(cfg, envtest.CRDInstallOptions{Paths: evpnCRDs(), ErrorIfPathMissing: true})
+	_, err = envtest.InstallCRDs(cfg, envtest.CRDInstallOptions{Paths: evpnCRDs("networkvniclaims", "networkaddressclaims"), ErrorIfPathMissing: true})
 	must(t, err)
-	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{core.AddToScheme, storage.AddToScheme, compute.AddToScheme, evpn.AddToScheme} {
-		must(t, add(scheme))
-	}
+	scheme := evpncontroller.Scheme()
+	must(t, storage.AddToScheme(scheme))
+	must(t, runtimeapi.AddToScheme(scheme))
 	api, err := client.New(cfg, client.Options{Scheme: scheme})
 	must(t, err)
 	const ns = "tenant-a"
@@ -73,12 +73,8 @@ func startCentral(ctx context.Context, t *testing.T) tenant {
 	machines := accountConfig(t, cfg, ns, "gardener-machines")
 	nodes := accountConfig(t, cfg, ns, "gardener-nodes")
 
-	// The simulator supplies the host and storage. Supply the EVPN control
-	// plane's observed network state and, later, the lease for the real VM UID.
 	n := &evpn.Network{ObjectMeta: metav1.ObjectMeta{Name: "blue", Namespace: ns}, Spec: evpn.NetworkSpec{CIDR: "10.12.0.0/24"}}
-	must(t, api.Create(ctx, n))
-	n.Status = evpn.NetworkStatus{VNI: 7, MTU: 1400, Conditions: []metav1.Condition{{Type: evpn.ConditionReady, Status: metav1.ConditionTrue, Reason: "Allocated", LastTransitionTime: metav1.Now()}}}
-	must(t, api.Status().Update(ctx, n))
+	startEVPN(ctx, t, env, api, n)
 
 	registry := bootstrapRegistry(t)
 	host := strings.TrimPrefix(registry.URL, "https://")

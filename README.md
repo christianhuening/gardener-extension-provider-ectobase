@@ -33,7 +33,7 @@ Use the Go version from `go.mod`, Helm 4 and Linux. Run `make check` for chart l
 
 - The manager runs with Helm’s service account. The test checks a TLS AdmissionReview and reconciles the example Shoot and CloudProfile with a hibernated worker pool.
 - The migration test uses separate seed namespaces, an in-memory garden store and Gardener’s ShootState and Worker restore functions. It verifies a changed image mapping, both class revisions and target credential bindings.
-- The node initialization test uses the generated Shoot RBAC and the example tenant reader with a Machine fixture and the EVPN NetworkLease CRD.
+- The node initialization test uses the generated Shoot RBAC and the example tenant reader with a Machine and a synthetic EVPN NetworkLease.
 
 ```sh
 go mod download
@@ -47,15 +47,17 @@ Run `make pair` on Linux amd64 with Go, cgo, Helm, Bash, curl and sha256sum. The
 
 The test runs separate seed, Shoot and Central APIs plus a private TLS registry. Gardener’s Worker component requests an active pool. The extension reconciles the infrastructure and control plane, generates a MachineClass and binds separate OS and cloud Secrets. The test submits gardenlet’s MCM Deployment to the TLS webhook and uses the returned patch. The controller and sidecar run with the generated service accounts and arguments, substituting local kubeconfigs and loopback ports for their pod equivalents.
 
-The test follows one pool through five steps.
+The [network test](test/integration/pair_network_test.go) registers EVPN as an external simulator plugin. The pinned Network reconciler and address allocator run under the EVPN provider’s own RBAC. A separate tenant exercises the opt-in managed Network permissions through gardenlet’s Infrastructure component. This checks an explicit MTU and node CIDR, then deletes that Network and verifies that EVPN releases its VNI.
 
-1. Upstream MCM creates a MachineSet and Machine. The sidecar provisions the VM and two disks. The test supplies an EVPN lease and a synthetic Node with the external cloud taint. The cloud-node controller must initialize its identity, topology and address. The test marks the Node Ready and verifies token revocation and Worker success.
-2. An image change in the CloudProfile triggers a rolling update. The test checks the replacement VM’s root Volume reference, a fresh bootstrap token and cleanup of the previous Machine, Node, VM, disks, bootstrap manifest, class and OS Secret.
+The worker test uses a pre-existing Network with its own VNI. It follows one pool through five steps.
+
+1. Upstream MCM creates a MachineSet and Machine. The sidecar provisions the VM and two disks. Central delegates a network attachment. The EVPN provider allocates the lease and address claims. The test verifies the grant UID, Network UID, VNI, MTU, subnet, IP and MAC. The cloud-node controller initializes a synthetic Node with the external cloud taint using the read-only tenant role. The test marks the Node Ready and verifies token revocation and Worker success.
+2. An image change in the CloudProfile triggers a rolling update. While both VMs run, each must hold its own IP and MAC. The replacement must keep its allocation through cleanup of the previous VM. The test checks the replacement VM’s root Volume reference, a fresh bootstrap token and cleanup of the previous Machine, Node, VM, disks, bootstrap manifest, class and OS Secret.
 3. The test requests hibernation of the running pool. The Worker actuator must scale both the MachineDeployment and MCM to zero. The VM, Node, disks and bootstrap tag must disappear. The updated MachineClass, its OS Secret and the original network must survive.
 4. Wake-up must create a new worker identity, Central VM and bootstrap token. The same initialization and revocation checks run again.
-5. Deletion through Gardener’s Worker component must also remove the class and OS Secret. The existing tenant network must survive.
+5. Deletion through Gardener’s Worker component must also remove the class and OS Secret. The test verifies that each grant, lease and both address claims disappear. The existing tenant Network and VNI must survive.
 
-The harness supplies the Shoot and CloudProfile state that gardenlet normally writes into the seed Cluster resource. It applies the rendered ManagedResources, stops the two local MCM processes after observing zero desired replicas and restores the Deployment to one replica on wake. It starts fresh processes from the live Deployment. There is no pod scheduler or kubelet in this test. The harness also removes each synthetic EVPN lease after checking VM cleanup.
+The harness supplies the Shoot and CloudProfile state that gardenlet normally writes into the seed Cluster resource. It applies the rendered ManagedResources, stops the two local MCM processes after observing zero desired replicas and restores the Deployment to one replica on wake. It starts fresh processes from the live Deployment. There is no pod scheduler or kubelet in this test. The host plugin is simulated. The network runtime uses in-memory gRPC, with no BGP speaker or changes to host networking.
 
 The simulator does not boot the OS or run an EVPN data plane. The [companion simulator test](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/blob/cbfdbb52c5125eda1c24fb097d32831f13f8e2fbf2618c901417e20ed73df650/pkg/driver/sidecar_test.go) reads the actual config drive. Follow the [live qualification checklist](docs/operations.md#acceptance-and-recovery) for guest boot and reachability.
 

@@ -53,6 +53,7 @@ func TestProviderPair(t *testing.T) {
 	seed, seedConfig := startSeed(t, false)
 	target, targetConfig := startShoot(t)
 	_, port, hook := startExtension(t, seed, seedConfig)
+	central.checkManagedNetwork(ctx, t, seed)
 	component, source, infra := prepareWorker(ctx, t, seed, central)
 	installMCM(t, seed, target, port, hook)
 	pool := workerPool{
@@ -62,7 +63,7 @@ func TestProviderPair(t *testing.T) {
 	}
 	stop := startMCM(t, seed, seedConfig, targetConfig)
 	t.Log("Started upstream MCM and the Ectobase sidecar with the TLS webhook patch")
-	initial := pool.waitReady(ctx, t, "")
+	initial := pool.waitReady(ctx, t, nil)
 	updated := pool.rollImage(ctx, t, initial)
 
 	// Exercise scale-down from a live MachineSet. The normal Worker deletion
@@ -74,7 +75,7 @@ func TestProviderPair(t *testing.T) {
 
 	pool.setHibernation(ctx, t, false)
 	startMCM(t, seed, seedConfig, targetConfig)
-	resumed := pool.waitReady(ctx, t, "")
+	resumed := pool.waitReady(ctx, t, nil)
 	resumed.checkReplacement(t, updated)
 	resumed.checkReplacement(t, initial)
 	if updated.class.UID != resumed.class.UID || updated.classOSSecret.UID != resumed.classOSSecret.UID {
@@ -106,7 +107,7 @@ type activeWorker struct {
 	bootstrapToken string
 }
 
-func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous types.UID) activeWorker {
+func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous *activeWorker) activeWorker {
 	t.Helper()
 	seed, target, central := p.seed, p.target, p.central
 	// The parent controller creates a Machine from the MachineDeployment
@@ -120,7 +121,7 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous types.
 			return false, err
 		}
 		// During a surge rollout both the previous and replacement Machines exist.
-		machines.Items = slices.DeleteFunc(machines.Items, func(m machine.Machine) bool { return m.UID == previous })
+		machines.Items = slices.DeleteFunc(machines.Items, func(m machine.Machine) bool { return previous != nil && m.UID == previous.worker.UID })
 		if len(machines.Items) != 1 {
 			return false, nil
 		}
@@ -134,7 +135,7 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous types.
 	if err != nil {
 		t.Fatalf("sidecar did not launch the VM: %v (phase %q, VM %q)", err, worker.Status.CurrentStatus.Phase, vm.Status.State)
 	}
-	if previous != "" {
+	if previous != nil {
 		// The old Machine is still healthy. It must not satisfy the rollout
 		// while the replacement has no Node.
 		resource, err := p.component.Get(ctx)
@@ -167,6 +168,13 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous types.
 	}
 	class, data := checkClass(t, seed, worker.Spec.Class.Name, p.sourceOSConfig, p.credentials)
 	registration := p.registerNode(vm)
+	central.checkAllocation(ctx, t, vm, registration.lease)
+	if previous != nil {
+		central.checkRetainedAllocation(ctx, t, *previous)
+		if previous.lease.Spec.IP == registration.lease.Spec.IP || previous.lease.Spec.MAC == registration.lease.Spec.MAC {
+			t.Fatal("expected distinct addresses throughout the surge")
+		}
+	}
 	node := registration.node
 	template := class.NodeTemplate
 	if template == nil || template.Region != "lab" || template.Zone != "lab-a" ||
@@ -265,7 +273,7 @@ func (p workerPool) rollImage(ctx context.Context, t *testing.T, previous active
 	must(t, p.seed.Update(ctx, cluster))
 	must(t, p.component.Deploy(ctx))
 
-	next := p.waitReady(ctx, t, previous.worker.UID)
+	next := p.waitReady(ctx, t, &previous)
 	next.checkReplacement(t, previous)
 	if p.singleSetOwner(ctx, t, next) != deployment || next.class.UID == previous.class.UID || next.classOSSecret.UID == previous.classOSSecret.UID {
 		t.Fatal("expected a new class and OS Secret on the original deployment")
@@ -276,6 +284,7 @@ func (p workerPool) rollImage(ctx context.Context, t *testing.T, previous active
 		t.Fatal("Central did not provision the updated root image")
 	}
 	p.checkReleased(ctx, t, previous)
+	p.central.checkRetainedAllocation(ctx, t, next)
 	p.checkClassRemoved(ctx, t, previous)
 	t.Log("Updated the root image and removed the superseded worker, class and OS data")
 	return next
@@ -340,12 +349,11 @@ func (p workerPool) checkReleased(ctx context.Context, t *testing.T, w activeWor
 		requireAbsent(ctx, t, p.central.api, client.ObjectKey{Namespace: w.vm.Namespace, Name: disk.VolumeRef.Name}, &storage.Volume{})
 	}
 	p.central.checkBootstrap(t, string(w.worker.UID), http.StatusNotFound)
-	// The simulator has no EVPN controller. Release only our synthetic lease.
-	must(t, p.central.api.Delete(ctx, w.lease, client.Preconditions{UID: &w.lease.UID}))
+	p.central.checkAllocationReleased(ctx, t, w.lease)
 	retained := p.central.network.DeepCopy()
 	must(t, p.central.api.Get(ctx, client.ObjectKeyFromObject(retained), retained))
-	if retained.UID != p.central.network.UID || retained.DeletionTimestamp != nil {
-		t.Fatal("tenant network was replaced or deleted")
+	if retained.UID != p.central.network.UID || !provider.NetworkReady(retained) || retained.Status.VNI != p.central.network.Status.VNI || retained.Status.MTU != p.central.network.Status.MTU {
+		t.Fatal("tenant Network, VNI or MTU changed during cleanup")
 	}
 }
 
@@ -371,17 +379,12 @@ func prepareWorker(ctx context.Context, t *testing.T, seed client.Client, centra
 	placement.Zones[0].CellSelector = map[string]string{"cell": central.cell}
 	profile.Spec.ProviderConfig, err = apis.Encode(placement)
 	must(t, err)
-	var network apis.InfrastructureConfig
-	must(t, apis.Decode(shoot.Spec.Provider.InfrastructureConfig, "InfrastructureConfig", &network))
-	network.Network.Class = sim.NetworkClass
-	shoot.Spec.Provider.InfrastructureConfig, err = apis.Encode(network)
-	must(t, err)
 	must(t, seed.Create(ctx, clusterResource(t, shoot, profile)))
 	i := reconcileControlPlane(t, seed, shoot, central.network)
 	var status apis.InfrastructureStatus
 	must(t, apis.Decode(i.Status.ProviderStatus, "InfrastructureStatus", &status))
-	if status.NetworkUID != string(central.network.UID) {
-		t.Fatal("missing Central network identity")
+	if status.NetworkUID != string(central.network.UID) || status.NetworkClass != "evpn" || status.MTU != central.network.Status.MTU {
+		t.Fatal("unexpected Central Network identity or MTU")
 	}
 	component, source := deployWorker(t, seed, shoot, profile, i, []byte("#cloud-config\nhostname: <<MACHINE_NAME>>\n# token=<<BOOTSTRAP_TOKEN>>\n"))
 	return component, source, i
@@ -426,6 +429,6 @@ func prepareNodes(t *testing.T, seed, target client.Client, targetConfig *rest.C
 	reader, err := manager.CentralClient(cfg)
 	must(t, err)
 	return func(vm *compute.Machine) registeredNode {
-		return initializeNode(t, target, central.api, shoot, reader, central.network, vm, infra)
+		return initializeNode(t, target, shoot, reader, central.network, vm, infra)
 	}
 }

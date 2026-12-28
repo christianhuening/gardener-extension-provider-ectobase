@@ -113,8 +113,12 @@ func startExtension(t *testing.T, seed client.Client, config *rest.Config) (*res
 	return restricted, port, webhook
 }
 
-func evpnCRDs() []string {
-	return []string{filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networks.yaml"), filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networkleases.yaml")}
+func evpnCRDs(extra ...string) []string {
+	var paths []string
+	for _, name := range append([]string{"networks", "networkleases"}, extra...) {
+		paths = append(paths, filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_"+name+".yaml"))
+	}
+	return paths
 }
 
 func startSeed(t *testing.T, withCentralFixture bool) (client.Client, *rest.Config) {

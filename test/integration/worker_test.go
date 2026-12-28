@@ -59,7 +59,7 @@ func clusterResource(t *testing.T, shoot *garden.Shoot, profile *garden.CloudPro
 		}
 		return runtime.RawExtension{Raw: b}
 	}
-	return &ext.Cluster{ObjectMeta: metav1.ObjectMeta{Name: shootNS}, Spec: ext.ClusterSpec{Shoot: raw(shoot), CloudProfile: raw(profile)}}
+	return &ext.Cluster{ObjectMeta: metav1.ObjectMeta{Name: shoot.Status.TechnicalID}, Spec: ext.ClusterSpec{Shoot: raw(shoot), CloudProfile: raw(profile)}}
 }
 
 func testWorker(t *testing.T, c client.Client, restricted *rest.Config, shoot *garden.Shoot, profile *garden.CloudProfile, infra *ext.Infrastructure) {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
+	evpncontroller "github.com/ectobase/ectobase-provider-evpn/pkg/controller"
 	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	ext "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	auth "k8s.io/api/authentication/v1"
@@ -80,7 +81,10 @@ func testCloudNode(t *testing.T, seed client.Client, admin *rest.Config, n *evpn
 		provider.UIDLabel: "original-uid", provider.MachineLabel: "worker-1", provider.RegionLabel: "lab", provider.ZoneLabel: "lab-a", provider.ClusterLabel: "shoot-a"}},
 		Spec: compute.MachineSpec{MachineClassRef: compute.LocalObjectReference{Name: "small"}, Interfaces: []compute.MachineInterface{{Name: "net0", Attachment: compute.NetworkAttachmentSource{ClassName: "evpn", Ref: &compute.TypedObjectReference{APIGroup: evpn.GroupVersion.Group, Kind: "Network", Name: n.Name}}}}}}
 	create(vm)
-	initializeNode(t, seed, seed, shoot, central, n, vm, infra)
+	// The seed-only test has no Central network controller.
+	create(&evpn.NetworkLease{ObjectMeta: metav1.ObjectMeta{Namespace: n.Namespace, Name: evpncontroller.LeaseName(string(vm.UID), "net0", n.Name), OwnerReferences: []metav1.OwnerReference{{APIVersion: evpn.GroupVersion.String(), Kind: "Network", Name: n.Name, UID: n.UID}}},
+		Spec: evpn.NetworkLeaseSpec{IP: "10.12.0.9", MAC: "02:11:33:44:55:66", Machine: vm.Name, MachineID: string(vm.UID), Network: n.Name, Interface: "net0"}})
+	initializeNode(t, seed, shoot, central, n, vm, infra)
 }
 
 type registeredNode struct {
@@ -88,20 +92,12 @@ type registeredNode struct {
 	lease *evpn.NetworkLease
 }
 
-func initializeNode(t *testing.T, target, api client.Client, shoot kubernetes.Interface, central client.Client, n *evpn.Network, vm *compute.Machine, infra *ext.Infrastructure) registeredNode {
+func initializeNode(t *testing.T, target client.Client, shoot kubernetes.Interface, central client.Client, n *evpn.Network, vm *compute.Machine, infra *ext.Infrastructure) registeredNode {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	// Keep addresses distinct while a surge replica is joining the pool.
-	leases := &evpn.NetworkLeaseList{}
-	must(t, api.List(ctx, leases, client.InNamespace(n.Namespace)))
-	ip, mac := "10.12.0.9", "02:11:33:44:55:66"
-	if slices.ContainsFunc(leases.Items, func(l evpn.NetworkLease) bool { return l.Spec.IP == ip }) {
-		ip, mac = "10.12.0.10", "02:11:33:44:55:67"
-	}
-	lease := &evpn.NetworkLease{ObjectMeta: metav1.ObjectMeta{Namespace: n.Namespace, Name: string(vm.UID) + ".net0." + n.Name, OwnerReferences: []metav1.OwnerReference{{APIVersion: evpn.GroupVersion.String(), Kind: "Network", Name: n.Name, UID: n.UID}}},
-		Spec: evpn.NetworkLeaseSpec{IP: ip, MAC: mac, Machine: vm.Name, MachineID: string(vm.UID), Network: n.Name, Interface: "net0"}}
-	must(t, api.Create(ctx, lease))
+	lease := &evpn.NetworkLease{}
+	must(t, central.Get(ctx, client.ObjectKey{Namespace: n.Namespace, Name: evpncontroller.LeaseName(string(vm.UID), "net0", n.Name)}, lease))
 	if err := central.Delete(ctx, lease); !apierrors.IsForbidden(err) {
 		t.Fatalf("expected a read-only lease reader, got %v", err)
 	}
@@ -144,16 +140,24 @@ func installTenantRole(t *testing.T, api client.Client, filename, namespace stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(bytes.ReplaceAll(raw, []byte("tenant-a"), []byte(namespace))), 1024)
+	for _, obj := range rbacObjects(t, bytes.ReplaceAll(raw, []byte("tenant-a"), []byte(namespace))) {
+		must(t, api.Create(t.Context(), obj))
+	}
+}
+
+func rbacObjects(t *testing.T, raw []byte) []*unstructured.Unstructured {
+	t.Helper()
+	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 1024)
+	var objects []*unstructured.Unstructured
 	for {
 		obj := &unstructured.Unstructured{}
 		if err := decoder.Decode(obj); err == io.EOF {
-			break
+			return objects
 		} else if err != nil {
 			t.Fatal(err)
 		}
-		if err := api.Create(t.Context(), obj); err != nil {
-			t.Fatal(err)
+		if len(obj.Object) > 0 {
+			objects = append(objects, obj)
 		}
 	}
 }
