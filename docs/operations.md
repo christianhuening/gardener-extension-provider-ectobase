@@ -57,6 +57,8 @@ After initial reconciliation, preserve namespace, network name, class and owners
 
 Explicit worker zones restrict placement. An omitted list selects the region’s zones in profile order, excluding zones that mark the machine type or root volume type unavailable. Explicit lists containing an unavailable zone and pools without a compatible zone are rejected. Pin zones to keep placement stable if profile availability changes. Minimum and maximum replicas are split across them. Each deployment needs a positive rollout budget. If splitting leaves a zone with both limits at zero, it gets one surge replica or one unavailable replica if surge is forbidden. Size quotas for parallel zonal rollouts.
 
+An image reference change creates a new class for each affected zone. For existing deployments the extension makes the class and its OS Secret visible to the seed controller before Gardener [lists the class names](https://github.com/gardener/gardener/blob/v1.156.1/extensions/pkg/controller/worker/genericactuator/actuator_reconcile.go#L77-L87). This lets the Worker finish even if MCM has already [pruned the old MachineSet](https://github.com/gardener/machine-controller-manager/blob/v0.63.1/pkg/controller/deployment_sync.go#L568-L605). Gardener still waits for the target MachineSet, checks failures and replica health and removes old classes. Check that the new VM’s root Volume references the expected image before retiring the previous image.
+
 After a scale-down, check the remaining Machines and their Central resources directly. The Worker can report success as soon as the desired replicas are available while MCM is still deleting the excess Machine. Wait for its Node, VM, disks and bootstrap tag to disappear before reusing capacity.
 
 ## Hibernation and wake-up

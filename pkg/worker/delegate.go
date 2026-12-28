@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -218,6 +219,11 @@ func (d *delegate) DeployMachineClasses(ctx context.Context) error {
 	if err := d.prepare(ctx); err != nil {
 		return err
 	}
+	return d.deployClasses(ctx, nil)
+}
+
+// A rollout may need to stage only a subset. Always preflight the full plan.
+func (d *delegate) deployClasses(ctx context.Context, only sets.Set[string]) error {
 	classes, err := d.classesForDeployment(ctx)
 	if err != nil {
 		return err
@@ -235,6 +241,9 @@ func (d *delegate) DeployMachineClasses(ctx context.Context) error {
 		}
 	}
 	for name, binding := range classes {
+		if only != nil && !only.Has(name) {
+			continue
+		}
 		if err := d.deployClass(ctx, name, binding); err != nil {
 			return err
 		}
@@ -247,12 +256,16 @@ func (b binding) matches(class *machine.MachineClass) bool {
 	return class.DeletionTimestamp == nil && class.Provider == provider.Type && json.Unmarshal(class.ProviderSpec.Raw, &existing) == nil && equality.Semantic.DeepEqual(existing, b.definition.Spec)
 }
 
+func (b binding) owns(secret *core.Secret) bool {
+	return secret.DeletionTimestamp == nil && secret.Labels[constants.GardenerPurpose] == constants.GardenPurposeMachineClass && secret.Labels[provider.ClusterLabel] == b.definition.Spec.ClusterID
+}
+
 func (d *delegate) deployClass(ctx context.Context, name string, b binding) error {
 	meta := metav1.ObjectMeta{Name: name, Namespace: d.worker.Namespace}
 	secret := &core.Secret{ObjectMeta: meta}
 	spec := b.definition.Spec
 	if _, err := controllerutil.CreateOrPatch(ctx, d.seed, secret, func() error {
-		if secret.ResourceVersion != "" && (secret.Labels[constants.GardenerPurpose] != constants.GardenPurposeMachineClass || secret.Labels[provider.ClusterLabel] != spec.ClusterID) {
+		if secret.ResourceVersion != "" && !b.owns(secret) {
 			return fmt.Errorf("foreign Secret %s", name)
 		}
 		metav1.SetMetaDataLabel(&secret.ObjectMeta, constants.GardenerPurpose, constants.GardenPurposeMachineClass)
@@ -282,5 +295,4 @@ func (d *delegate) deployClass(ctx context.Context, name string, b binding) erro
 	return err
 }
 
-func (*delegate) PreReconcileHook(context.Context) error  { return nil }
 func (*delegate) PostReconcileHook(context.Context) error { return nil }
