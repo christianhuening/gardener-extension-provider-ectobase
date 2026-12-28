@@ -227,10 +227,10 @@ func (w activeWorker) checkReplacement(t *testing.T, previous activeWorker) {
 	}
 }
 
-func (p workerPool) checkClassRemoved(ctx context.Context, t *testing.T, w activeWorker) {
+func (p workerPool) checkClassRemoved(ctx context.Context, t *testing.T, class *machine.MachineClass, osData *core.Secret) {
 	t.Helper()
 	// Gardener requests deletion. MCM may still be releasing finalizers.
-	classKey, secretKey := client.ObjectKeyFromObject(w.class), client.ObjectKeyFromObject(w.classOSSecret)
+	classKey, secretKey := client.ObjectKeyFromObject(class), client.ObjectKeyFromObject(osData)
 	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
 		if err := p.seed.Get(ctx, classKey, &machine.MachineClass{}); !apierrors.IsNotFound(err) {
 			return false, err
@@ -296,7 +296,7 @@ func (p workerPool) rollImage(ctx context.Context, t *testing.T, previous active
 	}
 	p.checkReleased(ctx, t, previous)
 	p.central.checkRetainedAllocation(ctx, t, next)
-	p.checkClassRemoved(ctx, t, previous)
+	p.checkClassRemoved(ctx, t, previous.class, previous.classOSSecret)
 	t.Log("Updated the root image and removed the superseded worker, class and OS data")
 	return next
 }

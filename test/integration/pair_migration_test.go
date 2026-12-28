@@ -96,7 +96,7 @@ func (m migration) restore(ctx context.Context, t *testing.T, c tenant, shootAPI
 	must(t, component.WaitCleanup(ctx))
 	// The registry tag belongs to the original UID, not the restored Machine.
 	pool.checkReleased(ctx, t, m.original)
-	pool.checkClassRemoved(ctx, t, m.original)
+	pool.checkClassRemoved(ctx, t, class, osData)
 	c.checkBootstrap(t, string(restored.UID), http.StatusNotFound)
 	t.Log("Deleted the migrated worker and its original bootstrap manifest from the second seed")
 }
