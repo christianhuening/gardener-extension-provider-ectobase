@@ -15,7 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	vpa "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/webhook"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/webhook"
 )
 
 type gardenContext struct{}

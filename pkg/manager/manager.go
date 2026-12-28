@@ -30,11 +30,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/controlplane"
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/infrastructure"
-	admission "github.com/christianhuening/gardener-extension-provider-ectobase/pkg/webhook"
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/worker"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/controlplane"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/infrastructure"
+	admission "github.com/ectobase/gardener-extension-provider-ectobase/pkg/webhook"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/worker"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 type Options struct {

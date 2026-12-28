@@ -21,7 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/infrastructure"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/infrastructure"
 )
 
 const config = `{"apiVersion":"ectobase.provider.extensions.gardener.cloud/v1alpha1","kind":"InfrastructureConfig","network":{"name":"blue","class":"evpn"}}`

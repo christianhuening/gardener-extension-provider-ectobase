@@ -23,7 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/worker"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/worker"
 )
 
 func runningSnapshot(t *testing.T, dep workers.MachineDeployment) (*machine.Machine, []byte) {

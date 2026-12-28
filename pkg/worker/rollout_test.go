@@ -16,7 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/worker"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/worker"
 )
 
 func liveDeployment(name, className string) *machine.MachineDeployment {

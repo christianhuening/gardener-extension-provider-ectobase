@@ -13,8 +13,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/apis"
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/credentials"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/apis"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/credentials"
 )
 
 func shootRBAC(sa string) (map[string][]byte, error) {

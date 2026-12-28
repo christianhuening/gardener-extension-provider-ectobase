@@ -27,10 +27,10 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/apis"
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/cloud"
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/manager"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/apis"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/cloud"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/manager"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 // Central serves Machines natively. This read-only fixture exercises discovery

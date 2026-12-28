@@ -1,5 +1,5 @@
 {{- $name := "gardener-extension-provider-ectobase" -}}
-{{- $image := default (printf "ghcr.io/christianhuening/gardener-extension-provider-ectobase:%s" .Chart.AppVersion) .Values.image -}}
+{{- $image := default (printf "ghcr.io/ectobase/gardener-extension-provider-ectobase:%s" .Chart.AppVersion) .Values.image -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

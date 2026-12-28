@@ -13,9 +13,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/apis"
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/credentials"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/apis"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/credentials"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 func (d *delegate) validateCredentials(ctx context.Context, infra apis.InfrastructureStatus) error {

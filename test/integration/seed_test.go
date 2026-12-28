@@ -28,7 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/manager"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/manager"
 )
 
 func TestSeed(t *testing.T) {

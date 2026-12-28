@@ -1,5 +1,5 @@
 BINARY := provider-ectobase
-IMAGE ?= ghcr.io/christianhuening/gardener-extension-provider-ectobase:dev
+IMAGE ?= ghcr.io/ectobase/gardener-extension-provider-ectobase:dev
 
 .PHONY: build test check image chart integration pair
 build:
