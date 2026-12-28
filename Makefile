@@ -1,12 +1,13 @@
 BINARY := provider-ectobase
-IMAGE ?= ghcr.io/christianhuening/gardener-extension-provider-ectobase:dev
+IMAGE ?= ghcr.io/ectobase/gardener-extension-provider-ectobase:dev
 
 .PHONY: build test check image chart integration pair
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/$(BINARY) ./cmd/$(BINARY)
 
+# Helm reads the chart in a subprocess, outside Go's test cache tracking.
 test:
-	go test ./...
+	go test -count=1 ./...
 
 check: chart
 	test -z "$$(gofmt -l cmd pkg test)" || { gofmt -l cmd pkg test; exit 1; }

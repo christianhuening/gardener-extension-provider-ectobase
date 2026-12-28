@@ -27,7 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/worker"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/worker"
 )
 
 // Run Gardener's snapshot import. Stop at normal reconciliation so we can

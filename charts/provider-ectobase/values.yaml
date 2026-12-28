@@ -1,7 +1,7 @@
 # Empty image defaults to the chart's appVersion in the extension GHCR repository.
 image: ""
 # Specify the independently released, compatible machine provider.
-mcmImage: ghcr.io/christianhuening/machine-controller-manager-provider-ectobase:v0.1.0
+mcmImage: ghcr.io/ectobase/machine-controller-manager-provider-ectobase:v0.1.0
 replicaCount: 1
 # Only enable for trusted credential writers and privately routed APIs or registries.
 privateNetworks: false

@@ -18,7 +18,7 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/manager"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/manager"
 )
 
 // Controller-runtime reserves controller names for the life of a process.

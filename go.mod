@@ -1,14 +1,14 @@
-module github.com/christianhuening/gardener-extension-provider-ectobase
+module github.com/ectobase/gardener-extension-provider-ectobase
 
 go 1.27.4
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
-	github.com/christianhuening/machine-controller-manager-provider-ectobase v0.0.0-20261228004634-cbfdbb52c512
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/ectobase/ectobase v0.0.0-20261227211157-759b039112af
 	github.com/ectobase/ectobase-provider-evpn v0.0.0-20261227193101-85ba538c0f3a
 	github.com/ectobase/ectobase/eri v0.0.0-20261227191345-5296fcdd3893
+	github.com/ectobase/machine-controller-manager-provider-ectobase v0.0.0-20261228092602-d5e3ad2daa4a
 	github.com/gardener/etcd-druid/api v0.39.2
 	github.com/gardener/gardener v1.156.1
 	github.com/gardener/gardener/pkg/apis v1.156.1

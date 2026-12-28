@@ -48,7 +48,7 @@ test -x "$ECTOBASE_SIM_BINARY"
 # Use each controller's own go.mod, including the driver version providing
 # the extension’s class types. The test installs its matching tenant role.
 mcm="$(go list -m -f '{{.Dir}}' github.com/gardener/machine-controller-manager)"
-MCM_PROVIDER_DIR="$(go list -m -f '{{.Dir}}' github.com/christianhuening/machine-controller-manager-provider-ectobase)"
+MCM_PROVIDER_DIR="$(go list -m -f '{{.Dir}}' github.com/ectobase/machine-controller-manager-provider-ectobase)"
 GARDENER_DIR="$(go list -m -f '{{.Dir}}' github.com/gardener/gardener)"
 EVPN_DIR="$(go list -m -f '{{.Dir}}' github.com/ectobase/ectobase-provider-evpn)"
 export MCM_PROVIDER_DIR GARDENER_DIR EVPN_DIR

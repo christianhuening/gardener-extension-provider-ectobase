@@ -23,7 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/controlplane"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/controlplane"
 )
 
 const namespace = "shoot--demo--test"

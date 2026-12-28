@@ -33,10 +33,10 @@ import (
 	tokenutil "k8s.io/cluster-bootstrap/token/util"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/apis"
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/credentials"
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/manager"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/apis"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/credentials"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/manager"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 // TestProviderPair exercises the handoff from the Gardener worker delegate to

@@ -17,10 +17,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/apis"
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/cloud"
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/credentials"
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/manager"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/apis"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/cloud"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/credentials"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/manager"
 )
 
 func main() {

@@ -16,9 +16,9 @@ spec:
       injectGardenKubeconfig: true
       helm:
         ociRepository:
-          repository: ghcr.io/christianhuening/gardener-extension-provider-ectobase/charts/provider-ectobase
+          repository: ghcr.io/ectobase/gardener-extension-provider-ectobase/charts/provider-ectobase
           tag: 0.1.0
       values:
-        image: ghcr.io/christianhuening/gardener-extension-provider-ectobase:v0.1.0
-        mcmImage: ghcr.io/christianhuening/machine-controller-manager-provider-ectobase:v0.1.0
+        image: ghcr.io/ectobase/gardener-extension-provider-ectobase:v0.1.0
+        mcmImage: ghcr.io/ectobase/machine-controller-manager-provider-ectobase:v0.1.0
         privateNetworks: false

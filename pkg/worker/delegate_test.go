@@ -29,9 +29,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	seedfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/worker"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/driver"
-	"github.com/christianhuening/machine-controller-manager-provider-ectobase/pkg/provider"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/worker"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/driver"
+	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
 const namespace = "shoot--demo--test"

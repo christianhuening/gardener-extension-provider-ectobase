@@ -24,7 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/worker"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/worker"
 )
 
 // Use separate namespaces on the disposable API server to stand in for

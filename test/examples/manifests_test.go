@@ -39,6 +39,7 @@ func TestManifestsPassGardenerValidation(t *testing.T) {
 				if errs := operatorvalidation.ValidateExtension(&e); len(errs) > 0 {
 					t.Fatal(errs)
 				}
+				t.Run("release", func(t *testing.T) { testReleaseReferences(t, e) })
 				return
 			}
 			obj, _, err := decoder.Decode(raw, nil, nil)

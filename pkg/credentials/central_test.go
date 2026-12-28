@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/credentials"
+	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/credentials"
 )
 
 func TestProjectedCentralCredentials(t *testing.T) {

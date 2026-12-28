@@ -1,8 +1,8 @@
 # Gardener provider for Ectobase
 
-This extension provisions workers for **hosted Gardener Shoots** on [Ectobase](https://github.com/ectobase/ectobase). It runs on a seed and installs the [machine provider](https://github.com/christianhuening/machine-controller-manager-provider-ectobase) beside Gardener’s machine-controller-manager (MCM). Central owns VM scheduling and storage. The controllers have no cell or host privileges.
+This extension provisions workers for **hosted Gardener Shoots** on [Ectobase](https://github.com/ectobase/ectobase). It runs on a seed and installs the [machine provider](https://github.com/ectobase/machine-controller-manager-provider-ectobase) beside Gardener’s machine-controller-manager (MCM). Central owns VM scheduling and storage. The controllers have no cell or host privileges.
 
-**Experimental.** The current target is Gardener v1.156.1, MCM v0.63.1, Ectobase [759b039](https://github.com/ectobase/ectobase/tree/759b039112afe90748dec180d66cbb2c706c6c1f) and EVPN [85ba538](https://github.com/ectobase/ectobase-provider-evpn/tree/85ba538c0f3a2f1db4a224e02b4a7df6af928e6f). The [first guest boot and live Shoot](https://github.com/christianhuening/gardener-extension-provider-ectobase/issues/1) still need qualification. The example versions and registry paths illustrate a release. They do not imply that one has been published.
+**Experimental.** The current target is Gardener v1.156.1, MCM v0.63.1, Ectobase [759b039](https://github.com/ectobase/ectobase/tree/759b039112afe90748dec180d66cbb2c706c6c1f) and EVPN [85ba538](https://github.com/ectobase/ectobase-provider-evpn/tree/85ba538c0f3a2f1db4a224e02b4a7df6af928e6f). The [first guest boot and live Shoot](https://github.com/ectobase/gardener-extension-provider-ectobase/issues/1) still need qualification. The example versions and registry paths illustrate a release. They do not imply that one has been published.
 
 ## What runs where
 
@@ -20,12 +20,12 @@ Use [the operator guide](docs/operations.md) for all prerequisites, privileges, 
 ## Scope
 
 - One tenant namespace and one IPv4 network per Shoot. Use a routed network with working DNS and a CNI overlay. A Ready EVPN Network alone is insufficient.
-- Rolling updates, one explicitly typed root volume, OCI guest images and an external OS extension. Prefer immutable image digests. Native guest bootstrap is [tracked separately](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/issues/1).
+- Rolling updates, one explicitly typed root volume, OCI guest images and an external OS extension. Prefer immutable image digests. Native guest bootstrap is [tracked separately](https://github.com/ectobase/machine-controller-manager-provider-ectobase/issues/1).
 - No self-hosted control planes, in-place OS updates, extra worker data volumes, per-worker encryption requests, provider-managed ingress, Service load balancers, CSI provisioner, DNSRecord or backup controllers. Use independent extensions where applicable.
 
 ## Development
 
-Use the Go version from `go.mod`, Helm 4 and Linux. Run `make check` for chart lint, rendering, formatting, dependency checks, vet, tests, static build and CLI smoke test. Run `go test -race ./cmd/... ./pkg/...` for race detection. `make image` builds and smoke-tests the scratch image with Docker.
+Use the Go version from `go.mod`, Helm 4 and Linux. Run `make check` for chart lint, rendering, formatting, dependency checks, vet, tests, static build and CLI smoke test. The [release test](test/examples/release_test.go) packages the chart using the version in the Extension example and checks both default images against the example. Run `go test -race ./cmd/... ./pkg/...` for race detection. `make image` builds and smoke-tests the scratch image with Docker.
 
 ### Seed reconciliation
 
@@ -63,7 +63,7 @@ The harness supplies the Shoot and CloudProfile state that gardenlet normally wr
 
 The Shoot API remains running. The garden-side state store is in memory. The test covers the Worker part of a migration. It does not move the Shoot API server or restore etcd from backup. There is no pod scheduler or kubelet in this test. The host plugin is simulated. The network runtime uses in-memory gRPC, with no BGP speaker or changes to host networking.
 
-The simulator does not boot the OS or run an EVPN data plane. The [companion simulator test](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/blob/cbfdbb52c5125eda1c24fb097d32831f13f8e2fbf2618c901417e20ed73df650/pkg/driver/sidecar_test.go) reads the actual config drive. Follow the [live qualification checklist](docs/operations.md#acceptance-and-recovery) for guest boot and reachability.
+The simulator does not boot the OS or run an EVPN data plane. The [companion simulator test](https://github.com/ectobase/machine-controller-manager-provider-ectobase/blob/d5e3ad2daa4ad32189fd11353d99f80c4e255a885f6ac96a5f50b0a03c7daffa/pkg/driver/sidecar_test.go) reads the actual config drive. Follow the [live qualification checklist](docs/operations.md#acceptance-and-recovery) for guest boot and reachability.
 
 To reuse test assets, set `ECTOBASE_SIM_BINARY` to an absolute path to the matching `ectoctl-sim` and `ECTOBASE_SIM_KUBERNETES_BINARIES` to a directory with `kube-apiserver`, `kube-controller-manager` and `etcd`. For long Unix socket paths, set `ECTOBASE_TEST_DIR` to a short, unused directory path. The test refuses to reuse an existing directory.
 
