@@ -65,12 +65,14 @@ func (p workerPool) migrate(ctx context.Context, t *testing.T, w activeWorker) m
 	return m
 }
 
-func (m migration) restore(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) {
+// Each target uses a fresh seed API, extension and pair of MCM processes.
+func (m migration) startTarget(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) (workerPool, activeWorker, func()) {
 	t.Helper()
 	seed, config := startSeed(t, false)
 	_, port, hook := startExtension(t, seed, config, runTargetExtension(t.TempDir()))
 	must(t, seed.Create(ctx, &core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: shootNS}}))
-	must(t, seed.Create(ctx, c.freshCredentials(ctx, t)))
+	c.secret = c.freshCredentials(ctx, t)
+	must(t, seed.Create(ctx, c.secret))
 	m.shoot.Status.LastOperation = &garden.LastOperation{Type: garden.LastOperationTypeRestore, State: garden.LastOperationStateProcessing}
 	must(t, seed.Create(ctx, clusterResource(t, m.shoot, m.profile)))
 	infra := reconcileControlPlane(t, seed, m.shoot, c.network)
@@ -87,18 +89,54 @@ func (m migration) restore(ctx context.Context, t *testing.T, c tenant, shootAPI
 		t.Fatal("expected a fresh class and OS Secret on the target seed")
 	}
 
-	startMCM(t, seed, config, shootConfig)
-	must(t, component.Wait(ctx))
-	m.checkAdoption(ctx, t, pool, restored.UID)
-	t.Log("Target MCM adopted the original VM, Node, disks and EVPN allocation")
+	m.checkResources(ctx, t, pool)
+	prior := m.original
+	prior.worker, prior.class, prior.classOSSecret = restored, class, osData
+	pool.registerNode = nodeRegistration(t, seed, shootAPI, shootConfig, c, infra)
+	return pool, prior, startMCM(t, seed, config, shootConfig)
+}
 
-	must(t, component.Destroy(ctx))
-	must(t, component.WaitCleanup(ctx))
-	// The registry tag belongs to the original UID, not the restored Machine.
-	pool.checkReleased(ctx, t, m.original)
-	pool.checkClassRemoved(ctx, t, class, osData)
-	c.checkBootstrap(t, string(restored.UID), http.StatusNotFound)
-	t.Log("Deleted the migrated worker and its original bootstrap manifest from the second seed")
+func (m migration) restoreAndRoll(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) migration {
+	t.Helper()
+	const updated = "registry.example.org/images/worker:after-move"
+	setWorkerImage(t, m.profile, updated)
+	pool, prior, stop := m.startTarget(ctx, t, c, shootAPI, shootConfig)
+	deps := &machine.MachineDeploymentList{}
+	must(t, pool.seed.List(ctx, deps, client.InNamespace(shootNS)))
+	if len(deps.Items) != 1 {
+		t.Fatalf("expected one restored deployment, got %d", len(deps.Items))
+	}
+	next := pool.waitRollout(ctx, t, prior, updated, deps.Items[0].UID)
+	c.checkBootstrap(t, string(prior.worker.UID), http.StatusNotFound)
+	checkNoTokens(ctx, t, shootAPI)
+	stop()
+	t.Log("Adopted the original worker before replacing it with the target image")
+	return pool.migrate(ctx, t, next)
+}
+
+func (m migration) restore(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) {
+	t.Helper()
+	pool, prior, _ := m.startTarget(ctx, t, c, shootAPI, shootConfig)
+	must(t, pool.component.Wait(ctx))
+	m.checkAdoption(ctx, t, pool, prior.worker.UID)
+	checkNoTokens(ctx, t, shootAPI)
+	t.Log("Target MCM adopted the original VM, Node, disks and EVPN allocation")
+	must(t, pool.component.Destroy(ctx))
+	must(t, pool.component.WaitCleanup(ctx))
+	pool.checkReleased(ctx, t, prior)
+	pool.checkClassRemoved(ctx, t, prior.class, prior.classOSSecret)
+	c.checkBootstrap(t, string(prior.worker.UID), http.StatusNotFound)
+	checkNoTokens(ctx, t, shootAPI)
+	t.Log("Deleted the migrated worker and its original bootstrap manifest from the final seed")
+}
+
+func checkNoTokens(ctx context.Context, t *testing.T, shootAPI client.Client) {
+	t.Helper()
+	tokens := &core.SecretList{}
+	must(t, shootAPI.List(ctx, tokens, client.InNamespace(metav1.NamespaceSystem)))
+	if len(tokens.Items) != 0 {
+		t.Fatal("unexpected Secret in the disposable Shoot after adoption or cleanup")
+	}
 }
 
 func waitForMCM(ctx context.Context, t *testing.T, seed client.Client) {
@@ -173,6 +211,6 @@ func (m migration) checkResources(ctx context.Context, t *testing.T, p workerPoo
 			t.Fatalf("lost original disk %s", key)
 		}
 	}
-	p.central.checkBootstrap(t, string(m.original.worker.UID), http.StatusOK)
+	p.central.checkBootstrap(t, string(m.original.bootstrapUID), http.StatusOK)
 	p.central.checkRetainedAllocation(ctx, t, m.original)
 }

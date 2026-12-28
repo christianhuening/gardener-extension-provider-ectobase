@@ -92,9 +92,17 @@ func TestProviderPair(t *testing.T) {
 	}) {
 		return
 	}
+	if !t.Run("restore-and-roll", func(t *testing.T) {
+		if saved.state == nil {
+			t.Skip("run the source subtest to capture the snapshot")
+		}
+		saved = saved.restoreAndRoll(ctx, t, central, target, targetConfig)
+	}) {
+		return
+	}
 	t.Run("restore", func(t *testing.T) {
 		if saved.state == nil {
-			t.Skip("run both subtests to restore the source snapshot")
+			t.Skip("run all subtests to restore the snapshot")
 		}
 		saved.restore(ctx, t, central, target, targetConfig)
 	})
@@ -116,6 +124,7 @@ type activeWorker struct {
 	class          *machine.MachineClass
 	classOSSecret  *core.Secret
 	bootstrapToken string
+	bootstrapUID   types.UID
 }
 
 func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous *activeWorker) activeWorker {
@@ -149,6 +158,11 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous *activ
 	if previous != nil {
 		// The old Machine is still healthy. It must not satisfy the rollout
 		// while the replacement has no Node.
+		prior := &machine.Machine{}
+		must(t, seed.Get(ctx, client.ObjectKeyFromObject(previous.worker), prior))
+		if prior.UID != previous.worker.UID || prior.Spec.ProviderID != previous.worker.Spec.ProviderID || prior.Status.CurrentStatus.Phase != machine.MachineRunning || prior.DeletionTimestamp != nil {
+			t.Fatal("replacement launched before the original Machine was Running")
+		}
 		resource, err := p.component.Get(ctx)
 		must(t, err)
 		if op := resource.Status.LastOperation; op == nil || op.State != garden.LastOperationStateProcessing {
@@ -217,7 +231,7 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous *activ
 
 	must(t, p.component.Wait(ctx))
 	t.Log("Worker ready with matching Node identity and revoked token")
-	return activeWorker{worker: worker, vm: vm, class: class, classOSSecret: data, registeredNode: registration, bootstrapToken: token}
+	return activeWorker{worker: worker, vm: vm, class: class, classOSSecret: data, registeredNode: registration, bootstrapToken: token, bootstrapUID: worker.UID}
 }
 
 func (w activeWorker) checkReplacement(t *testing.T, previous activeWorker) {
@@ -272,18 +286,29 @@ func (p workerPool) rollImage(ctx context.Context, t *testing.T, previous active
 	must(t, p.seed.Get(ctx, client.ObjectKey{Name: shootNS}, cluster))
 	profile := &garden.CloudProfile{}
 	must(t, json.Unmarshal(cluster.Spec.CloudProfile.Raw, profile))
-	var cfg apis.CloudProfileConfig
-	must(t, apis.Decode(profile.Spec.ProviderConfig, "CloudProfileConfig", &cfg))
 	const updated = "registry.example.org/images/worker:updated"
-	cfg.Images[0].Reference = updated
+	setWorkerImage(t, profile, updated)
 	var err error
-	profile.Spec.ProviderConfig, err = apis.Encode(cfg)
-	must(t, err)
 	cluster.Spec.CloudProfile.Raw, err = json.Marshal(profile)
 	must(t, err)
 	must(t, p.seed.Update(ctx, cluster))
 	must(t, p.component.Deploy(ctx))
 
+	return p.waitRollout(ctx, t, previous, updated, deployment)
+}
+
+func setWorkerImage(t *testing.T, profile *garden.CloudProfile, reference string) {
+	t.Helper()
+	var cfg apis.CloudProfileConfig
+	must(t, apis.Decode(profile.Spec.ProviderConfig, "CloudProfileConfig", &cfg))
+	cfg.Images[0].Reference = reference
+	var err error
+	profile.Spec.ProviderConfig, err = apis.Encode(cfg)
+	must(t, err)
+}
+
+func (p workerPool) waitRollout(ctx context.Context, t *testing.T, previous activeWorker, updated string, deployment types.UID) activeWorker {
+	t.Helper()
 	next := p.waitReady(ctx, t, &previous)
 	next.checkReplacement(t, previous)
 	if p.singleSetOwner(ctx, t, next.worker) != deployment || next.class.UID == previous.class.UID || next.classOSSecret.UID == previous.classOSSecret.UID {
@@ -359,7 +384,7 @@ func (p workerPool) checkReleased(ctx context.Context, t *testing.T, w activeWor
 	for _, disk := range w.vm.Spec.Volumes {
 		requireAbsent(ctx, t, p.central.api, client.ObjectKey{Namespace: w.vm.Namespace, Name: disk.VolumeRef.Name}, &storage.Volume{})
 	}
-	p.central.checkBootstrap(t, string(w.worker.UID), http.StatusNotFound)
+	p.central.checkBootstrap(t, string(w.bootstrapUID), http.StatusNotFound)
 	p.central.checkAllocationReleased(ctx, t, w.lease)
 	retained := p.central.network.DeepCopy()
 	must(t, p.central.api.Get(ctx, client.ObjectKeyFromObject(retained), retained))
@@ -411,6 +436,13 @@ func prepareNodes(t *testing.T, seed, target client.Client, targetConfig *rest.C
 	applyManagedResource(t, seed, target, "extension-controlplane-shoot")
 	const name = "cloud-controller-manager"
 	must(t, target.Create(ctx, &core.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: metav1.NamespaceSystem}}))
+	return nodeRegistration(t, seed, target, targetConfig, central, infra)
+}
+
+func nodeRegistration(t *testing.T, seed, target client.Client, targetConfig *rest.Config, central tenant, infra *ext.Infrastructure) func(*compute.Machine) registeredNode {
+	t.Helper()
+	ctx := t.Context()
+	const name = "cloud-controller-manager"
 	shoot, err := kubernetes.NewForConfig(accountConfig(t, targetConfig, metav1.NamespaceSystem, name))
 	must(t, err)
 	// Use only the keys projected by the actual seed Deployment.
