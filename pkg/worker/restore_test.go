@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	workers "github.com/gardener/gardener/extensions/pkg/controller/worker"
 	"github.com/gardener/gardener/extensions/pkg/controller/worker/genericactuator"
 	garden "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
@@ -24,6 +25,28 @@ import (
 
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/worker"
 )
+
+func runningSnapshot(t *testing.T, dep workers.MachineDeployment) (*machine.Machine, []byte) {
+	t.Helper()
+	ref := machine.ClassSpec{Kind: "MachineClass", Name: dep.ClassName}
+	vm := machine.Machine{
+		ObjectMeta: metav1.ObjectMeta{Name: "live-worker", Namespace: namespace, Labels: map[string]string{workers.LabelKeyMachineDeploymentName: dep.Name}},
+		Spec:       machine.MachineSpec{Class: ref, ProviderID: "ectobase://tenant/live-worker/previous-uid"},
+	}
+	set := machine.MachineSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-set", Namespace: namespace},
+		Spec:       machine.MachineSetSpec{Replicas: 1, Template: machine.MachineTemplateSpec{Spec: machine.MachineSpec{Class: ref}}},
+	}
+	state, err := shootstate.MarshalMachineState(&shootstate.MachineState{
+		MachineDeployments: map[string]*shootstate.MachineDeploymentState{
+			dep.Name: {Replicas: 1, MachineSets: []machine.MachineSet{set}, Machines: []machine.Machine{vm}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &vm, state
+}
 
 func TestRestoreAfterProfileChange(t *testing.T) {
 	ctx := t.Context()
@@ -53,13 +76,7 @@ func TestRestoreAfterProfileChange(t *testing.T) {
 	if bytes.Contains(raw, []byte("sensitive")) || bytes.Contains(raw, []byte("#cloud-config")) || bytes.Contains(raw, []byte("bootstrapPassword")) {
 		t.Fatal("worker snapshot contains Secret data")
 	}
-	ref := machine.ClassSpec{Kind: "MachineClass", Name: dep.ClassName}
-	vm := machine.Machine{ObjectMeta: metav1.ObjectMeta{Name: "live-worker", Namespace: namespace}, Spec: machine.MachineSpec{Class: ref, ProviderID: "ectobase://tenant/live-worker/previous-uid"}}
-	set := machine.MachineSet{ObjectMeta: metav1.ObjectMeta{Name: "pool-set", Namespace: namespace}, Spec: machine.MachineSetSpec{Replicas: 1, Template: machine.MachineTemplateSpec{Spec: machine.MachineSpec{Class: ref}}}}
-	state, err := shootstate.MarshalMachineState(&shootstate.MachineState{MachineDeployments: map[string]*shootstate.MachineDeploymentState{dep.Name: {Replicas: 1, MachineSets: []machine.MachineSet{set}, Machines: []machine.Machine{vm}}}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	vm, state := runningSnapshot(t, dep)
 	snapshot.Spec.Gardener = []garden.GardenerResourceData{{Name: constants.DataTypeMachineState, Type: constants.DataTypeMachineState, Data: runtime.RawExtension{Raw: state}}}
 
 	for _, scenario := range []string{"new-image", "new-selector", "missing", "different-uid", "different-shoot", "missing-deployment", "foreign-class"} {
@@ -137,10 +154,10 @@ func TestRestoreAfterProfileChange(t *testing.T) {
 				t.Error("profile change was ignored")
 			}
 			restored := &machine.Machine{}
-			if err := target.Get(ctx, client.ObjectKeyFromObject(&vm), restored); err != nil {
+			if err := target.Get(ctx, client.ObjectKeyFromObject(vm), restored); err != nil {
 				t.Fatal(err)
 			}
-			if restored.Spec.ProviderID != vm.Spec.ProviderID || restored.Spec.Class != ref {
+			if restored.Spec.ProviderID != vm.Spec.ProviderID || restored.Spec.Class != vm.Spec.Class {
 				t.Fatal("restored a different Machine identity")
 			}
 			old := &machine.MachineClass{}

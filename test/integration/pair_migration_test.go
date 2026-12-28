@@ -22,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -65,12 +66,14 @@ func (p workerPool) migrate(ctx context.Context, t *testing.T, w activeWorker) m
 	return m
 }
 
-func (m migration) restore(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) {
+// Each target uses a fresh seed API, extension and pair of MCM processes.
+func (m migration) prepareTarget(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) (workerPool, activeWorker, *rest.Config) {
 	t.Helper()
 	seed, config := startSeed(t, false)
 	_, port, hook := startExtension(t, seed, config, runTargetExtension(t.TempDir()))
 	must(t, seed.Create(ctx, &core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: shootNS}}))
-	must(t, seed.Create(ctx, c.freshCredentials(ctx, t)))
+	c.secret = c.freshCredentials(ctx, t)
+	must(t, seed.Create(ctx, c.secret))
 	m.shoot.Status.LastOperation = &garden.LastOperation{Type: garden.LastOperationTypeRestore, State: garden.LastOperationStateProcessing}
 	must(t, seed.Create(ctx, clusterResource(t, m.shoot, m.profile)))
 	infra := reconcileControlPlane(t, seed, m.shoot, c.network)
@@ -87,18 +90,126 @@ func (m migration) restore(ctx context.Context, t *testing.T, c tenant, shootAPI
 		t.Fatal("expected a fresh class and OS Secret on the target seed")
 	}
 
-	startMCM(t, seed, config, shootConfig)
-	must(t, component.Wait(ctx))
-	m.checkAdoption(ctx, t, pool, restored.UID)
-	t.Log("Target MCM adopted the original VM, Node, disks and EVPN allocation")
+	m.checkResources(ctx, t, pool)
+	prior := m.original
+	prior.worker, prior.class, prior.classOSSecret = restored, class, osData
+	pool.registerNode = nodeRegistration(t, seed, shootAPI, shootConfig, c, infra)
+	return pool, prior, config
+}
 
-	must(t, component.Destroy(ctx))
-	must(t, component.WaitCleanup(ctx))
-	// The registry tag belongs to the original UID, not the restored Machine.
-	pool.checkReleased(ctx, t, m.original)
+func (m migration) restoreAndRoll(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) migration {
+	t.Helper()
+	const updated = "registry.example.org/images/worker:after-move"
+	setWorkerImage(t, m.profile, "registry.example.org/images/worker:interim")
+	pool, prior, config := m.prepareTarget(ctx, t, c, shootAPI, shootConfig)
+
+	// Hold off starting the MCM processes until the seed has a newer image.
+	// The pending Machine must be adopted before that image can roll out.
+	held := &machine.MachineDeploymentList{}
+	must(t, pool.seed.List(ctx, held, client.InNamespace(shootNS)))
+	if len(held.Items) != 1 || !held.Items[0].Spec.Paused || held.Items[0].Spec.Template.Spec.Class.Name == prior.worker.Spec.Class.Name {
+		t.Fatal("expected a paused deployment for the interim image")
+	}
+	interim := held.Items[0].Spec.Template.Spec.Class.Name
+	class, osData := checkClass(t, pool.seed, interim, pool.sourceOSConfig, pool.credentials)
+
+	cluster := &ext.Cluster{}
+	must(t, pool.seed.Get(ctx, client.ObjectKey{Name: shootNS}, cluster))
+	setWorkerImage(t, m.profile, updated)
+	raw, err := json.Marshal(m.profile)
+	must(t, err)
+	cluster.Spec.CloudProfile.Raw = raw
+	must(t, pool.seed.Update(ctx, cluster))
+	t.Log("Updated the target CloudProfile a second time with the original Machine pending")
+
+	waitForReplacement := pool.watchReplacement(ctx, t, config, prior.worker, interim)
+	stop := startMCM(t, pool.seed, config, shootConfig)
+	first := waitForReplacement()
+	next := pool.waitRollout(ctx, t, prior, updated, held.Items[0].UID)
+	if next.worker.UID != first {
+		t.Fatal("the Machine with the updated root image was not the first replacement")
+	}
 	pool.checkClassRemoved(ctx, t, class, osData)
-	c.checkBootstrap(t, string(restored.UID), http.StatusNotFound)
-	t.Log("Deleted the migrated worker and its original bootstrap manifest from the second seed")
+	t.Log("The first replacement used the newest root image and retired the interim class without booting it")
+	c.checkBootstrap(t, string(prior.worker.UID), http.StatusNotFound)
+	checkNoTokens(ctx, t, shootAPI)
+	stop()
+	t.Log("Adopted the original worker before replacing it with the target image")
+	return pool.migrate(ctx, t, next)
+}
+
+// Watch from the list revision before starting MCM. A later VM read can
+// miss a replacement launched while the restored Machine was still Pending.
+func (p workerPool) watchReplacement(ctx context.Context, t *testing.T, config *rest.Config, original *machine.Machine, interim string) func() types.UID {
+	t.Helper()
+	cl, err := client.NewWithWatch(config, client.Options{Scheme: p.seed.Scheme()})
+	must(t, err)
+	before := &machine.MachineList{}
+	must(t, cl.List(ctx, before, client.InNamespace(shootNS)))
+	if len(before.Items) != 1 || before.Items[0].UID != original.UID || before.Items[0].Status.CurrentStatus.Phase == machine.MachineRunning {
+		t.Fatal("expected only the restored Machine awaiting adoption before MCM startup")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	t.Cleanup(cancel)
+	events, err := cl.Watch(ctx, &machine.MachineList{}, &client.ListOptions{Namespace: shootNS, Raw: &metav1.ListOptions{ResourceVersion: before.ResourceVersion}})
+	must(t, err)
+	t.Cleanup(events.Stop)
+	return func() types.UID {
+		t.Helper()
+		defer cancel()
+		running := false
+		for event := range events.ResultChan() {
+			if event.Type == watch.Bookmark {
+				continue
+			}
+			m, ok := event.Object.(*machine.Machine)
+			if !ok || event.Type == watch.Error {
+				t.Fatalf("unexpected Machine watch event %s", event.Type)
+			}
+			if m.UID != original.UID {
+				if m.Spec.Class.Name == interim {
+					t.Fatal("MCM launched the interim image after the profile changed")
+				}
+				if !running || event.Type != watch.Added {
+					t.Fatalf("observed replacement %s before adoption or missed its creation", event.Type)
+				}
+				t.Log("Observed the restored Machine reach Running before the replacement was created")
+				return m.UID
+			}
+			if event.Type == watch.Deleted || m.DeletionTimestamp != nil || m.Spec.ProviderID != original.Spec.ProviderID {
+				t.Fatal("original Machine disappeared or changed identity before rollout")
+			}
+			running = m.Status.CurrentStatus.Phase == machine.MachineRunning
+		}
+		t.Fatalf("Machine watch ended before the replacement appeared: %v", ctx.Err())
+		return ""
+	}
+}
+
+func (m migration) restore(ctx context.Context, t *testing.T, c tenant, shootAPI client.Client, shootConfig *rest.Config) {
+	t.Helper()
+	pool, prior, config := m.prepareTarget(ctx, t, c, shootAPI, shootConfig)
+	startMCM(t, pool.seed, config, shootConfig)
+	must(t, pool.component.Wait(ctx))
+	m.checkAdoption(ctx, t, pool, prior.worker.UID)
+	checkNoTokens(ctx, t, shootAPI)
+	t.Log("Target MCM adopted the original VM, Node, disks and EVPN allocation")
+	must(t, pool.component.Destroy(ctx))
+	must(t, pool.component.WaitCleanup(ctx))
+	pool.checkReleased(ctx, t, prior)
+	pool.checkClassRemoved(ctx, t, prior.class, prior.classOSSecret)
+	c.checkBootstrap(t, string(prior.worker.UID), http.StatusNotFound)
+	checkNoTokens(ctx, t, shootAPI)
+	t.Log("Deleted the migrated worker and its original bootstrap manifest from the final seed")
+}
+
+func checkNoTokens(ctx context.Context, t *testing.T, shootAPI client.Client) {
+	t.Helper()
+	tokens := &core.SecretList{}
+	must(t, shootAPI.List(ctx, tokens, client.InNamespace(metav1.NamespaceSystem)))
+	if len(tokens.Items) != 0 {
+		t.Fatal("unexpected Secret in the disposable Shoot after adoption or cleanup")
+	}
 }
 
 func waitForMCM(ctx context.Context, t *testing.T, seed client.Client) {
@@ -173,6 +284,6 @@ func (m migration) checkResources(ctx context.Context, t *testing.T, p workerPoo
 			t.Fatalf("lost original disk %s", key)
 		}
 	}
-	p.central.checkBootstrap(t, string(m.original.worker.UID), http.StatusOK)
+	p.central.checkBootstrap(t, string(m.original.bootstrapUID), http.StatusOK)
 	p.central.checkRetainedAllocation(ctx, t, m.original)
 }
