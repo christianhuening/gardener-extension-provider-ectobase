@@ -122,10 +122,13 @@ func (m migration) restoreAndRoll(ctx context.Context, t *testing.T, c tenant, s
 	must(t, pool.seed.Update(ctx, cluster))
 	t.Log("Updated the target CloudProfile a second time with the original Machine pending")
 
-	checkOrder := pool.watchReplacement(ctx, t, config, prior.worker, interim)
+	waitForReplacement := pool.watchReplacement(ctx, t, config, prior.worker, interim)
 	stop := startMCM(t, pool.seed, config, shootConfig)
-	checkOrder()
+	first := waitForReplacement()
 	next := pool.waitRollout(ctx, t, prior, updated, held.Items[0].UID)
+	if next.worker.UID != first {
+		t.Fatal("the Machine with the updated root image was not the first replacement")
+	}
 	pool.checkClassRemoved(ctx, t, class, osData)
 	t.Log("The first replacement used the newest root image and retired the interim class without booting it")
 	c.checkBootstrap(t, string(prior.worker.UID), http.StatusNotFound)
@@ -137,7 +140,7 @@ func (m migration) restoreAndRoll(ctx context.Context, t *testing.T, c tenant, s
 
 // Watch from the list revision before starting MCM. A later VM read can
 // miss a replacement launched while the restored Machine was still Pending.
-func (p workerPool) watchReplacement(ctx context.Context, t *testing.T, config *rest.Config, original *machine.Machine, interim string) func() {
+func (p workerPool) watchReplacement(ctx context.Context, t *testing.T, config *rest.Config, original *machine.Machine, interim string) func() types.UID {
 	t.Helper()
 	cl, err := client.NewWithWatch(config, client.Options{Scheme: p.seed.Scheme()})
 	must(t, err)
@@ -151,7 +154,7 @@ func (p workerPool) watchReplacement(ctx context.Context, t *testing.T, config *
 	events, err := cl.Watch(ctx, &machine.MachineList{}, &client.ListOptions{Namespace: shootNS, Raw: &metav1.ListOptions{ResourceVersion: before.ResourceVersion}})
 	must(t, err)
 	t.Cleanup(events.Stop)
-	return func() {
+	return func() types.UID {
 		t.Helper()
 		defer cancel()
 		running := false
@@ -171,7 +174,7 @@ func (p workerPool) watchReplacement(ctx context.Context, t *testing.T, config *
 					t.Fatalf("observed replacement %s before adoption or missed its creation", event.Type)
 				}
 				t.Log("Observed the restored Machine reach Running before the replacement was created")
-				return
+				return m.UID
 			}
 			if event.Type == watch.Deleted || m.DeletionTimestamp != nil || m.Spec.ProviderID != original.Spec.ProviderID {
 				t.Fatal("original Machine disappeared or changed identity before rollout")
@@ -179,6 +182,7 @@ func (p workerPool) watchReplacement(ctx context.Context, t *testing.T, config *
 			running = m.Status.CurrentStatus.Phase == machine.MachineRunning
 		}
 		t.Fatalf("Machine watch ended before the replacement appeared: %v", ctx.Err())
+		return ""
 	}
 }
 
