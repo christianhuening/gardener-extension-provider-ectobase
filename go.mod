@@ -21,6 +21,7 @@ require (
 	k8s.io/autoscaler/vertical-pod-autoscaler v1.8.1
 	k8s.io/client-go v0.37.4
 	k8s.io/cloud-provider v0.37.4
+	k8s.io/cluster-bootstrap v0.37.4
 	k8s.io/component-base v0.37.4
 	k8s.io/klog/v2 v2.140.0
 	k8s.io/utils v0.0.0-20261203222508-229abab9d2c4
@@ -240,7 +241,6 @@ require (
 	istio.io/api v1.32.0 // indirect
 	istio.io/client-go v1.32.0 // indirect
 	k8s.io/apiserver v0.37.4 // indirect
-	k8s.io/cluster-bootstrap v0.37.4 // indirect
 	k8s.io/component-helpers v0.37.4 // indirect
 	k8s.io/kube-aggregator v0.37.4 // indirect
 	k8s.io/kube-openapi v0.0.0-20260821135717-be32def86098 // indirect

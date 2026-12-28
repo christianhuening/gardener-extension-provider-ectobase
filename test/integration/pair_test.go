@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	storage "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/sim"
@@ -25,11 +24,12 @@ import (
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
+	tokenapi "k8s.io/cluster-bootstrap/token/api"
+	tokenutil "k8s.io/cluster-bootstrap/token/util"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/apis"
@@ -56,7 +56,7 @@ func TestProviderPair(t *testing.T) {
 	installMCM(t, seed, target, port, hook)
 	pool := workerPool{
 		seed: seed, target: target, central: central, component: component,
-		source: source, credentials: infra.Spec.SecretRef,
+		sourceOSConfig: source, credentials: infra.Spec.SecretRef,
 		registerNode: prepareNodes(t, seed, target, targetConfig, central, infra),
 	}
 	stop := startMCM(t, seed, seedConfig, targetConfig)
@@ -65,9 +65,7 @@ func TestProviderPair(t *testing.T) {
 
 	// Exercise scale-down from a live MachineSet. The normal Worker deletion
 	// path alone would not detect failed MCM operations during hibernation.
-	pool.setHibernation(ctx, t, true)
-	must(t, component.Wait(ctx))
-	pool.checkHibernation(ctx, t, first)
+	pool.hibernate(ctx, t, first)
 	stop()
 	pool.checkReleased(ctx, t, first)
 	t.Log("Worker hibernated, MCM stopped and disks released")
@@ -75,10 +73,10 @@ func TestProviderPair(t *testing.T) {
 	pool.setHibernation(ctx, t, false)
 	startMCM(t, seed, seedConfig, targetConfig)
 	second := pool.waitReady(ctx, t)
-	if first.worker.Spec.ProviderID == second.worker.Spec.ProviderID || first.vm.UID == second.vm.UID || first.tokenUID == second.tokenUID {
+	if first.worker.Spec.ProviderID == second.worker.Spec.ProviderID || first.vm.UID == second.vm.UID || first.bootstrapToken == second.bootstrapToken {
 		t.Fatal("wake-up must create a new worker, Central VM and bootstrap token")
 	}
-	if first.class.UID != second.class.UID || first.data.UID != second.data.UID {
+	if first.class.UID != second.class.UID || first.classOSSecret.UID != second.classOSSecret.UID {
 		t.Fatal("wake-up replaced the retained MachineClass or OS data")
 	}
 	t.Log("Worker resumed with a new identity and the original class")
@@ -87,26 +85,25 @@ func TestProviderPair(t *testing.T) {
 	must(t, component.WaitCleanup(ctx))
 	pool.checkReleased(ctx, t, second)
 	requireAbsent(ctx, t, seed, client.ObjectKeyFromObject(second.class), &machine.MachineClass{})
-	requireAbsent(ctx, t, seed, client.ObjectKeyFromObject(second.data), &core.Secret{})
+	requireAbsent(ctx, t, seed, client.ObjectKeyFromObject(second.classOSSecret), &core.Secret{})
 }
 
 type workerPool struct {
-	seed, target client.Client
-	central      tenant
-	component    gardenworker.Interface
-	source       *core.Secret
-	credentials  core.SecretReference
-	registerNode func(*compute.Machine) (*core.Node, *evpn.NetworkLease)
+	seed, target   client.Client
+	central        tenant
+	component      gardenworker.Interface
+	sourceOSConfig *core.Secret
+	credentials    core.SecretReference
+	registerNode   func(*compute.Machine) registeredNode
 }
 
 type activeWorker struct {
-	worker   *machine.Machine
-	vm       *compute.Machine
-	class    *machine.MachineClass
-	data     *core.Secret
-	node     *core.Node
-	lease    *evpn.NetworkLease
-	tokenUID types.UID
+	registeredNode
+	worker         *machine.Machine
+	vm             *compute.Machine
+	class          *machine.MachineClass
+	classOSSecret  *core.Secret
+	bootstrapToken string
 }
 
 func (p workerPool) waitReady(ctx context.Context, t *testing.T) activeWorker {
@@ -146,12 +143,20 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T) activeWorker {
 	central.checkBootstrap(t, string(worker.UID), http.StatusOK)
 	tokens := &core.SecretList{}
 	must(t, target.List(ctx, tokens, client.InNamespace(metav1.NamespaceSystem)))
-	if len(tokens.Items) != 1 || tokens.Items[0].Type != "bootstrap.kubernetes.io/token" {
+	if len(tokens.Items) != 1 || tokens.Items[0].Type != tokenapi.SecretTypeBootstrapToken {
 		t.Fatal("expected one bootstrap token on the Shoot")
 	}
-	tokenKey := client.ObjectKeyFromObject(&tokens.Items[0])
-	class, data := checkClass(t, seed, worker.Spec.Class.Name, p.source, p.credentials)
-	node, lease := p.registerNode(vm)
+	issued := &tokens.Items[0]
+	tokenKey := client.ObjectKeyFromObject(issued)
+	// A fresh Secret UID alone does not guarantee fresh credentials.
+	// Compare only in memory and never include the token in test output.
+	token := tokenutil.TokenFromIDAndSecret(string(issued.Data[tokenapi.BootstrapTokenIDKey]), string(issued.Data[tokenapi.BootstrapTokenSecretKey]))
+	if !tokenutil.IsValidBootstrapToken(token) {
+		t.Fatal("missing or malformed bootstrap token")
+	}
+	class, data := checkClass(t, seed, worker.Spec.Class.Name, p.sourceOSConfig, p.credentials)
+	registration := p.registerNode(vm)
+	node := registration.node
 	template := class.NodeTemplate
 	if template == nil || template.Region != "lab" || template.Zone != "lab-a" ||
 		vm.Labels[provider.RegionLabel] != template.Region || vm.Labels[provider.ZoneLabel] != template.Zone ||
@@ -182,7 +187,7 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T) activeWorker {
 
 	must(t, p.component.Wait(ctx))
 	t.Log("Worker ready with matching Node identity and revoked token")
-	return activeWorker{worker: worker, vm: vm, class: class, data: data, node: node, lease: lease, tokenUID: tokens.Items[0].UID}
+	return activeWorker{worker: worker, vm: vm, class: class, classOSSecret: data, registeredNode: registration, bootstrapToken: token}
 }
 
 func (p workerPool) setHibernation(ctx context.Context, t *testing.T, enabled bool) {
@@ -199,22 +204,31 @@ func (p workerPool) setHibernation(ctx context.Context, t *testing.T, enabled bo
 	if !enabled {
 		// Gardenlet restores the desired replica on wake. The actuator
 		// itself is responsible for scaling to zero on hibernation.
-		must(t, kubeutils.ScaleDeployment(ctx, p.seed, client.ObjectKey{Namespace: shootNS, Name: "machine-controller-manager"}, 1))
+		must(t, kubeutils.ScaleDeployment(ctx, p.seed, mcmKey(), 1))
 	}
 	must(t, p.component.Deploy(ctx))
 }
 
-func (p workerPool) checkHibernation(ctx context.Context, t *testing.T, first activeWorker) {
+func (p workerPool) hibernate(ctx context.Context, t *testing.T, first activeWorker) {
 	t.Helper()
-	mcm := &apps.Deployment{}
-	must(t, p.seed.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: "machine-controller-manager"}, mcm))
+	p.setHibernation(ctx, t, true)
+	// The Cluster changed but Worker.Spec did not. The previous success can
+	// briefly still look current while the operation annotation is removed.
+	// Observe the new request reaching the MachineDeployment before Wait.
 	deployments := &machine.MachineDeploymentList{}
-	must(t, p.seed.List(ctx, deployments, client.InNamespace(shootNS)))
-	if len(deployments.Items) != 1 || deployments.Items[0].Spec.Replicas != 0 || mcm.Spec.Replicas == nil || *mcm.Spec.Replicas != 0 {
-		t.Fatal("expected one scaled-down MachineDeployment and no desired MCM replicas")
+	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, time.Minute, true, func(ctx context.Context) (bool, error) {
+		if err := p.seed.List(ctx, deployments, client.InNamespace(shootNS)); err != nil {
+			return false, err
+		}
+		return len(deployments.Items) == 1 && deployments.Items[0].Spec.Replicas == 0, nil
+	})
+	if err != nil {
+		t.Fatalf("expected the active pool to scale to zero: %v", err)
 	}
-	class, data := checkClass(t, p.seed, deployments.Items[0].Spec.Template.Spec.Class.Name, p.source, p.credentials)
-	if class.UID != first.class.UID || data.UID != first.data.UID || class.DeletionTimestamp != nil || data.DeletionTimestamp != nil {
+	must(t, p.component.Wait(ctx))
+	mcmDeployment(t, p.seed, 0)
+	class, data := checkClass(t, p.seed, deployments.Items[0].Spec.Template.Spec.Class.Name, p.sourceOSConfig, p.credentials)
+	if class.UID != first.class.UID || data.UID != first.classOSSecret.UID || class.DeletionTimestamp != nil || data.DeletionTimestamp != nil {
 		t.Fatal("hibernation must retain the original MachineClass and OS data")
 	}
 }
@@ -282,7 +296,7 @@ func prepareWorker(ctx context.Context, t *testing.T, seed client.Client, centra
 	return component, source, i
 }
 
-func prepareNodes(t *testing.T, seed, target client.Client, targetConfig *rest.Config, central tenant, infra *ext.Infrastructure) func(*compute.Machine) (*core.Node, *evpn.NetworkLease) {
+func prepareNodes(t *testing.T, seed, target client.Client, targetConfig *rest.Config, central tenant, infra *ext.Infrastructure) func(*compute.Machine) registeredNode {
 	t.Helper()
 	ctx := t.Context()
 	applyManagedResource(t, seed, seed, "extension-controlplane-seed")
@@ -320,7 +334,7 @@ func prepareNodes(t *testing.T, seed, target client.Client, targetConfig *rest.C
 	must(t, err)
 	reader, err := manager.CentralClient(cfg)
 	must(t, err)
-	return func(vm *compute.Machine) (*core.Node, *evpn.NetworkLease) {
+	return func(vm *compute.Machine) registeredNode {
 		return initializeNode(t, target, central.api, shoot, reader, central.network, vm, infra)
 	}
 }
