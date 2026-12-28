@@ -65,7 +65,8 @@ func clusterResource(t *testing.T, shoot *garden.Shoot, profile *garden.CloudPro
 func testWorker(t *testing.T, c client.Client, restricted *rest.Config, shoot *garden.Shoot, profile *garden.CloudProfile, infra *ext.Infrastructure) {
 	t.Helper()
 	ctx := t.Context()
-	component, secret := deployWorker(t, c, shoot, profile, infra, []byte("#cloud-config\n# <<MACHINE_NAME>>"))
+	component, secret := newWorker(t, c, shoot, profile, infra, []byte("#cloud-config\n# <<MACHINE_NAME>>"))
+	must(t, component.Deploy(ctx))
 	w := &ext.Worker{}
 	if err := wait.PollUntilContextTimeout(ctx, 150*time.Millisecond, 20*time.Second, true, func(ctx context.Context) (bool, error) {
 		if err := c.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: shoot.Name}, w); err != nil {
@@ -132,7 +133,7 @@ func testWorker(t *testing.T, c client.Client, restricted *rest.Config, shoot *g
 	}
 }
 
-func deployWorker(t *testing.T, c client.Client, shoot *garden.Shoot, profile *garden.CloudProfile, infra *ext.Infrastructure, data []byte) (gardenworker.Interface, *core.Secret) {
+func newWorker(t *testing.T, c client.Client, shoot *garden.Shoot, profile *garden.CloudProfile, infra *ext.Infrastructure, data []byte) (gardenworker.Interface, *core.Secret) {
 	t.Helper()
 	ctx := t.Context()
 	secret := &core.Secret{ObjectMeta: metav1.ObjectMeta{Name: "os-data", Namespace: shootNS}, Data: map[string][]byte{ext.OperatingSystemConfigSecretDataKey: data}}
@@ -147,9 +148,6 @@ func deployWorker(t *testing.T, c client.Client, shoot *garden.Shoot, profile *g
 			"cpu": {Init: osc.Data{SecretName: &secret.Name, GardenerNodeAgentSecretName: "agent-cpu"}},
 		},
 	}, 250*time.Millisecond, time.Second, 2*time.Minute)
-	if err := component.Deploy(ctx); err != nil {
-		t.Fatal(err)
-	}
 	return component, secret
 }
 
