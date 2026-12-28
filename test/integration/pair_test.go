@@ -210,8 +210,18 @@ func (w activeWorker) checkReplacement(t *testing.T, previous activeWorker) {
 
 func (p workerPool) checkClassRemoved(ctx context.Context, t *testing.T, w activeWorker) {
 	t.Helper()
-	requireAbsent(ctx, t, p.seed, client.ObjectKeyFromObject(w.class), &machine.MachineClass{})
-	requireAbsent(ctx, t, p.seed, client.ObjectKeyFromObject(w.classOSSecret), &core.Secret{})
+	// Gardener requests deletion. MCM may still be releasing finalizers.
+	classKey, secretKey := client.ObjectKeyFromObject(w.class), client.ObjectKeyFromObject(w.classOSSecret)
+	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := p.seed.Get(ctx, classKey, &machine.MachineClass{}); !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		err := p.seed.Get(ctx, secretKey, &core.Secret{})
+		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
+	})
+	if err != nil {
+		t.Fatalf("waiting for removal of MachineClass %s and Secret %s: %v", classKey, secretKey, err)
+	}
 }
 
 // The rollout must preserve the deployment, leave a single owned set for

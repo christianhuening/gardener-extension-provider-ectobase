@@ -19,6 +19,13 @@ import (
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/worker"
 )
 
+func liveDeployment(name, className string) *machine.MachineDeployment {
+	dep := &machine.MachineDeployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	dep.Spec.Replicas = 1
+	dep.Spec.Template.Spec.Class.Name = className
+	return dep
+}
+
 // Gardener snapshots the visible classes between PreReconcileHook and
 // DeployMachineClasses. MCM may prune the previous set before the next poll.
 func TestRolloutClassVisibleBeforeGardenerSnapshot(t *testing.T) {
@@ -44,9 +51,7 @@ func TestRolloutClassVisibleBeforeGardenerSnapshot(t *testing.T) {
 	if err := original.DeployMachineClasses(ctx); err != nil {
 		t.Fatal(err)
 	}
-	dep := &machine.MachineDeployment{ObjectMeta: metav1.ObjectMeta{Name: current.Name, Namespace: namespace}}
-	dep.Spec.Replicas = 1
-	dep.Spec.Template.Spec.Class.Name = current.ClassName
+	dep := liveDeployment(current.Name, current.ClassName)
 	if err := seed.Create(ctx, dep); err != nil {
 		t.Fatal(err)
 	}
@@ -148,8 +153,7 @@ func TestRolloutWaitsForManagerCache(t *testing.T) {
 			if cancelOnRead {
 				cache.onMiss = cancel
 			}
-			dep := &machine.MachineDeployment{ObjectMeta: metav1.ObjectMeta{Name: wanted[0].Name, Namespace: namespace}}
-			dep.Spec.Template.Spec.Class.Name = "old"
+			dep := liveDeployment(wanted[0].Name, "old")
 			if err := seed.Create(ctx, dep); err != nil {
 				t.Fatal(err)
 			}
@@ -174,16 +178,29 @@ func TestRolloutWaitsForManagerCache(t *testing.T) {
 }
 
 func TestRolloutPreflight(t *testing.T) {
-	ctx := t.Context()
-	const (
-		hibernating   = "hibernating"
-		foreignClass  = "class collision"
-		foreignSecret = "secret collision"
-		retired       = "unrelated deployment"
-		missing       = "existing deployment missing its class"
-	)
-	for _, scenario := range []string{hibernating, foreignClass, foreignSecret, retired, missing} {
-		t.Run(scenario, func(t *testing.T) {
+	type state struct {
+		shoot          *garden.Shoot
+		deployment     *machine.MachineDeployment
+		current, other metav1.ObjectMeta
+	}
+	cases := []struct {
+		name      string
+		prepare   func(state)
+		conflict  func(state) client.Object
+		wantStage bool
+	}{
+		{name: "hibernating", prepare: func(s state) { s.shoot.Spec.Hibernation = &garden.Hibernation{Enabled: new(true)} }},
+		{name: "unrelated deployment", prepare: func(s state) { s.deployment.Name = "retired" }},
+		{name: "existing deployment missing its class", prepare: func(s state) { s.deployment.Spec.Template.Spec.Class.Name = s.current.Name }, wantStage: true},
+		// Check every planned class before publishing even one new OS Secret.
+		{name: "class collision", conflict: func(s state) client.Object { return &machine.MachineClass{ObjectMeta: s.other, Provider: "other"} }},
+		{name: "secret collision", conflict: func(s state) client.Object {
+			return &core.Secret{ObjectMeta: s.current, Data: map[string][]byte{"marker": []byte("foreign")}}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
 			seed, w, c := fixture(t)
 			d, err := (worker.Factory{Seed: seed}).WorkerDelegate(ctx, w, c)
 			if err != nil {
@@ -193,39 +210,30 @@ func TestRolloutPreflight(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			current, other := wanted[0], wanted[1]
-			dep := &machine.MachineDeployment{ObjectMeta: metav1.ObjectMeta{Name: current.Name, Namespace: namespace}}
-			dep.Spec.Template.Spec.Class.Name = "old"
-			create := func(obj client.Object) {
-				t.Helper()
-				if err := seed.Create(ctx, obj); err != nil {
+			s := state{shoot: c.Shoot, deployment: liveDeployment(wanted[0].Name, "old"),
+				current: metav1.ObjectMeta{Namespace: namespace, Name: wanted[0].ClassName}, other: metav1.ObjectMeta{Namespace: namespace, Name: wanted[1].ClassName}}
+			if tc.prepare != nil {
+				tc.prepare(s)
+			}
+			var foreign client.Object
+			if tc.conflict != nil {
+				foreign = tc.conflict(s)
+				if err := seed.Create(ctx, foreign); err != nil {
 					t.Fatal(err)
 				}
 			}
-			key := client.ObjectKey{Namespace: namespace, Name: current.ClassName}
-			switch scenario {
-			case hibernating:
-				c.Shoot.Spec.Hibernation = &garden.Hibernation{Enabled: new(true)}
-			case foreignClass:
-				// Check every planned class before publishing even one new OS Secret.
-				create(&machine.MachineClass{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: other.ClassName}, Provider: "other"})
-			case foreignSecret:
-				create(&core.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: key.Name}, Data: map[string][]byte{"marker": []byte("foreign")}})
-			case retired:
-				dep.Name = "retired"
-			case missing:
-				dep.Spec.Template.Spec.Class.Name = current.ClassName
+			if err := seed.Create(ctx, s.deployment); err != nil {
+				t.Fatal(err)
 			}
-			create(dep)
 			err = d.PreReconcileHook(ctx)
-			expectError := scenario == foreignClass || scenario == foreignSecret
-			if (err != nil) != expectError {
-				t.Fatalf("expected failure=%t, got %v", expectError, err)
+			if (err != nil) != (foreign != nil) {
+				t.Fatalf("expected collision=%t, got %v", foreign != nil, err)
 			}
+			key := client.ObjectKey{Name: s.current.Name, Namespace: s.current.Namespace}
 			secret := &core.Secret{}
 			secretErr := seed.Get(ctx, key, secret)
 			classErr := seed.Get(ctx, key, &machine.MachineClass{})
-			if scenario == missing {
+			if tc.wantStage {
 				if secretErr != nil || classErr != nil {
 					t.Fatalf("expected missing rollout class to be restored: %v %v", secretErr, classErr)
 				}
@@ -234,7 +242,7 @@ func TestRolloutPreflight(t *testing.T) {
 			if !apierrors.IsNotFound(classErr) {
 				t.Fatal("unexpected class before the normal deploy phase")
 			}
-			if scenario == foreignSecret {
+			if _, ok := foreign.(*core.Secret); ok {
 				if secretErr != nil || string(secret.Data["marker"]) != "foreign" || len(secret.Data) != 1 {
 					t.Fatal("modified a foreign Secret")
 				}
