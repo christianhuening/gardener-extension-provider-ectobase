@@ -107,18 +107,23 @@ func mcmDeployment(t *testing.T, seed client.Client, replicas int32) *apps.Deplo
 	return dep
 }
 
-// Apply gardenlet's seed and Shoot roles and exercise the CLI emitted by the
-// extension. There is no resource manager to copy the Shoot resources here.
-func installMCM(t *testing.T, seed, target client.Client, port int, hook admission.MutatingWebhook) {
+// Reuse the Shoot's MCM role and ServiceAccount when restoring on a new seed.
+func installShootMCM(t *testing.T, seed, target client.Client) {
+	t.Helper()
+	ctx := t.Context()
+	applyManagedResource(t, seed, target, "shoot-core-machine-controller-manager")
+	must(t, target.Create(ctx, &core.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: mcmName, Namespace: metav1.NamespaceSystem}}))
+}
+
+// Submit gardenlet's Deployment to the extension's TLS webhook.
+func installMCM(t *testing.T, seed client.Client, port int, hook admission.MutatingWebhook, replicas int32) {
 	t.Helper()
 	ctx := t.Context()
 
 	must(t, seed.Create(ctx, &core.Secret{ObjectMeta: metav1.ObjectMeta{Name: "generic-token-kubeconfig", Namespace: shootNS}}))
-	deployer := mcm.New(seed, shootNS, fakesecrets.New(seed, shootNS), mcm.Values{Image: "registry.example.org/mcm:v1", Replicas: 1})
+	deployer := mcm.New(seed, shootNS, fakesecrets.New(seed, shootNS), mcm.Values{Image: "registry.example.org/mcm:v1", Replicas: replicas})
 	must(t, deployer.Deploy(ctx))
-	applyManagedResource(t, seed, target, "shoot-core-machine-controller-manager")
-	must(t, target.Create(ctx, &core.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: mcmName, Namespace: metav1.NamespaceSystem}}))
-	dep := mcmDeployment(t, seed, 1)
+	dep := mcmDeployment(t, seed, replicas)
 	dep.APIVersion = apps.SchemeGroupVersion.String()
 	dep.Kind = "Deployment"
 	raw, err := json.Marshal(dep)

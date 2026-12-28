@@ -40,53 +40,64 @@ import (
 )
 
 // TestProviderPair exercises the handoff from the Gardener worker delegate to
-// the pinned sidecar on three distinct APIs. No real guest runs in the simulator.
+// the pinned sidecar across seed, Shoot and Central APIs. No real guest runs in the simulator.
 func TestProviderPair(t *testing.T) {
 	if os.Getenv("ECTOBASE_TEST_MCM") == "" {
 		t.Skip("use make pair")
 	}
 	// Bound all rollout waits together, leaving five minutes of the Go
-	// test timeout for stopping the simulator and both Kubernetes APIs.
+	// test timeout for stopping the simulator and the disposable Kubernetes APIs.
 	ctx, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
 	defer cancel()
 	central := startCentral(ctx, t)
-	seed, seedConfig := startSeed(t, false)
 	target, targetConfig := startShoot(t)
-	_, port, hook := startExtension(t, seed, seedConfig)
-	central.checkManagedNetwork(ctx, t, seed)
-	component, source, infra := prepareWorker(ctx, t, seed, central)
-	installMCM(t, seed, target, port, hook)
-	pool := workerPool{
-		seed: seed, target: target, central: central, component: component,
-		sourceOSConfig: source, credentials: infra.Spec.SecretRef,
-		registerNode: prepareNodes(t, seed, target, targetConfig, central, infra),
+	var saved migration
+	// The source seed and all of its controllers must stop before restore.
+	if !t.Run("source", func(t *testing.T) {
+		seed, seedConfig := startSeed(t, false)
+		_, port, hook := startExtension(t, seed, seedConfig, manager.Options.Run)
+		central.checkManagedNetwork(ctx, t, seed)
+		component, source, infra := prepareWorker(ctx, t, seed, central)
+		installMCM(t, seed, port, hook, 1)
+		installShootMCM(t, seed, target)
+		pool := workerPool{
+			seed: seed, target: target, central: central, component: component,
+			sourceOSConfig: source, credentials: infra.Spec.SecretRef,
+			registerNode: prepareNodes(t, seed, target, targetConfig, central, infra),
+		}
+		stop := startMCM(t, seed, seedConfig, targetConfig)
+		t.Log("Started upstream MCM and the Ectobase sidecar with the TLS webhook patch")
+		initial := pool.waitReady(ctx, t, nil)
+		updated := pool.rollImage(ctx, t, initial)
+
+		// Exercise scale-down from a live MachineSet. The normal Worker deletion
+		// path alone would not detect failed MCM operations during hibernation.
+		pool.hibernate(ctx, t, updated)
+		stop()
+		pool.checkReleased(ctx, t, updated)
+		t.Log("Worker hibernated, MCM stopped and disks released")
+
+		pool.setHibernation(ctx, t, false)
+		stopResumed := startMCM(t, seed, seedConfig, targetConfig)
+		resumed := pool.waitReady(ctx, t, nil)
+		resumed.checkReplacement(t, updated)
+		resumed.checkReplacement(t, initial)
+		if updated.class.UID != resumed.class.UID || updated.classOSSecret.UID != resumed.classOSSecret.UID {
+			t.Fatal("wake-up replaced the retained MachineClass or OS data")
+		}
+		t.Log("Worker resumed with a new identity and the updated class")
+
+		stopResumed()
+		saved = pool.migrate(ctx, t, resumed)
+	}) {
+		return
 	}
-	stop := startMCM(t, seed, seedConfig, targetConfig)
-	t.Log("Started upstream MCM and the Ectobase sidecar with the TLS webhook patch")
-	initial := pool.waitReady(ctx, t, nil)
-	updated := pool.rollImage(ctx, t, initial)
-
-	// Exercise scale-down from a live MachineSet. The normal Worker deletion
-	// path alone would not detect failed MCM operations during hibernation.
-	pool.hibernate(ctx, t, updated)
-	stop()
-	pool.checkReleased(ctx, t, updated)
-	t.Log("Worker hibernated, MCM stopped and disks released")
-
-	pool.setHibernation(ctx, t, false)
-	startMCM(t, seed, seedConfig, targetConfig)
-	resumed := pool.waitReady(ctx, t, nil)
-	resumed.checkReplacement(t, updated)
-	resumed.checkReplacement(t, initial)
-	if updated.class.UID != resumed.class.UID || updated.classOSSecret.UID != resumed.classOSSecret.UID {
-		t.Fatal("wake-up replaced the retained MachineClass or OS data")
-	}
-	t.Log("Worker resumed with a new identity and the updated class")
-
-	must(t, component.Destroy(ctx))
-	must(t, component.WaitCleanup(ctx))
-	pool.checkReleased(ctx, t, resumed)
-	pool.checkClassRemoved(ctx, t, resumed)
+	t.Run("restore", func(t *testing.T) {
+		if saved.state == nil {
+			t.Skip("run both subtests to restore the source snapshot")
+		}
+		saved.restore(ctx, t, central, target, targetConfig)
+	})
 }
 
 type workerPool struct {
@@ -216,10 +227,10 @@ func (w activeWorker) checkReplacement(t *testing.T, previous activeWorker) {
 	}
 }
 
-func (p workerPool) checkClassRemoved(ctx context.Context, t *testing.T, w activeWorker) {
+func (p workerPool) checkClassRemoved(ctx context.Context, t *testing.T, class *machine.MachineClass, osData *core.Secret) {
 	t.Helper()
 	// Gardener requests deletion. MCM may still be releasing finalizers.
-	classKey, secretKey := client.ObjectKeyFromObject(w.class), client.ObjectKeyFromObject(w.classOSSecret)
+	classKey, secretKey := client.ObjectKeyFromObject(class), client.ObjectKeyFromObject(osData)
 	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
 		if err := p.seed.Get(ctx, classKey, &machine.MachineClass{}); !apierrors.IsNotFound(err) {
 			return false, err
@@ -234,7 +245,7 @@ func (p workerPool) checkClassRemoved(ctx context.Context, t *testing.T, w activ
 
 // The rollout must preserve the deployment, leave a single owned set for
 // the desired class and prune the previous set even if it finishes quickly.
-func (p workerPool) singleSetOwner(ctx context.Context, t *testing.T, w activeWorker) types.UID {
+func (p workerPool) singleSetOwner(ctx context.Context, t *testing.T, w *machine.Machine) types.UID {
 	t.Helper()
 	sets := &machine.MachineSetList{}
 	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
@@ -248,7 +259,7 @@ func (p workerPool) singleSetOwner(ctx context.Context, t *testing.T, w activeWo
 	}
 	set := &sets.Items[0]
 	owner := metav1.GetControllerOf(set)
-	if owner == nil || owner.Kind != "MachineDeployment" || !metav1.IsControlledBy(w.worker, set) || set.Spec.Template.Spec.Class.Name != w.class.Name {
+	if owner == nil || owner.Kind != "MachineDeployment" || !metav1.IsControlledBy(w, set) || set.Spec.Template.Spec.Class.Name != w.Spec.Class.Name {
 		t.Fatal("unexpected MachineSet ownership or class")
 	}
 	return owner.UID
@@ -256,7 +267,7 @@ func (p workerPool) singleSetOwner(ctx context.Context, t *testing.T, w activeWo
 
 func (p workerPool) rollImage(ctx context.Context, t *testing.T, previous activeWorker) activeWorker {
 	t.Helper()
-	deployment := p.singleSetOwner(ctx, t, previous)
+	deployment := p.singleSetOwner(ctx, t, previous.worker)
 	cluster := &ext.Cluster{}
 	must(t, p.seed.Get(ctx, client.ObjectKey{Name: shootNS}, cluster))
 	profile := &garden.CloudProfile{}
@@ -275,7 +286,7 @@ func (p workerPool) rollImage(ctx context.Context, t *testing.T, previous active
 
 	next := p.waitReady(ctx, t, &previous)
 	next.checkReplacement(t, previous)
-	if p.singleSetOwner(ctx, t, next) != deployment || next.class.UID == previous.class.UID || next.classOSSecret.UID == previous.classOSSecret.UID {
+	if p.singleSetOwner(ctx, t, next.worker) != deployment || next.class.UID == previous.class.UID || next.classOSSecret.UID == previous.classOSSecret.UID {
 		t.Fatal("expected a new class and OS Secret on the original deployment")
 	}
 	root := &storage.Volume{}
@@ -285,7 +296,7 @@ func (p workerPool) rollImage(ctx context.Context, t *testing.T, previous active
 	}
 	p.checkReleased(ctx, t, previous)
 	p.central.checkRetainedAllocation(ctx, t, next)
-	p.checkClassRemoved(ctx, t, previous)
+	p.checkClassRemoved(ctx, t, previous.class, previous.classOSSecret)
 	t.Log("Updated the root image and removed the superseded worker, class and OS data")
 	return next
 }
@@ -364,6 +375,8 @@ func must(t *testing.T, err error) {
 	}
 }
 
+const bootstrapTemplate = "#cloud-config\nhostname: <<MACHINE_NAME>>\n# token=<<BOOTSTRAP_TOKEN>>\n"
+
 func prepareWorker(ctx context.Context, t *testing.T, seed client.Client, central tenant) (gardenworker.Interface, *core.Secret, *ext.Infrastructure) {
 	t.Helper()
 	must(t, seed.Create(ctx, &core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: shootNS}}))
@@ -386,7 +399,8 @@ func prepareWorker(ctx context.Context, t *testing.T, seed client.Client, centra
 	if status.NetworkUID != string(central.network.UID) || status.NetworkClass != "evpn" || status.MTU != central.network.Status.MTU {
 		t.Fatal("unexpected Central Network identity or MTU")
 	}
-	component, source := deployWorker(t, seed, shoot, profile, i, []byte("#cloud-config\nhostname: <<MACHINE_NAME>>\n# token=<<BOOTSTRAP_TOKEN>>\n"))
+	component, source := newWorker(t, seed, shoot, profile, i, []byte(bootstrapTemplate))
+	must(t, component.Deploy(ctx))
 	return component, source, i
 }
 

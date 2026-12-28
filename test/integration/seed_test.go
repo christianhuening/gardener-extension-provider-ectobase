@@ -36,7 +36,7 @@ func TestSeed(t *testing.T) {
 		t.Skip("use make integration with setup-envtest")
 	}
 	seed, config := startSeed(t, true)
-	restricted, port, webhook := startExtension(t, seed, config)
+	restricted, port, webhook := startExtension(t, seed, config, manager.Options.Run)
 	t.Run("registration", func(t *testing.T) {
 		if webhook.ClientConfig.Service.Port == nil || *webhook.ClientConfig.Service.Port != 443 {
 			t.Fatal("unexpected webhook service port")
@@ -48,7 +48,9 @@ func TestSeed(t *testing.T) {
 	})
 }
 
-func startExtension(t *testing.T, seed client.Client, config *rest.Config) (*rest.Config, int, admission.MutatingWebhook) {
+type extensionRunner func(manager.Options, context.Context, *rest.Config) error
+
+func startExtension(t *testing.T, seed client.Client, config *rest.Config, run extensionRunner) (*rest.Config, int, admission.MutatingWebhook) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -67,7 +69,7 @@ func startExtension(t *testing.T, seed client.Client, config *rest.Config) (*res
 	done := make(chan error, 1)
 	opts := manager.Options{Image: "registry.example.org/extension:v1", MCMImage: "registry.example.org/mcm:v1", Namespace: ns, HealthAddress: "0", WebhookHost: "127.0.0.1", WebhookPort: port, CertDir: t.TempDir()}
 	restricted := installChart(t, seed, config, ns)
-	go func() { done <- opts.Run(ctx, restricted) }()
+	go func() { done <- run(opts, ctx, restricted) }()
 	t.Cleanup(func() {
 		cancel()
 		select {

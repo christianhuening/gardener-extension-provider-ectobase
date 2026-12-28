@@ -75,6 +75,8 @@ Keep the original pools, zones, tenant, network and registry available until res
 
 If an image reference or selector changes during migration, existing Machines and active MachineSets still need their original class. The target restores both revisions before starting MCM. It binds the classes to the target seed’s credential Secret and current pool OS data. No credential values or bootstrap payloads travel in the ConfigMap. Keep old images available until the rollout completes. A later reconcile drops classes that Gardener has removed.
 
+After restore the seed Machine has a new Kubernetes UID. Its provider ID must still end in the original seed Machine UID. Check that the Node has the same provider ID, that the Central VM, disks and NetworkLease have retained their UIDs, and that only one Machine is running for each original worker. The private bootstrap tag uses the original UID through deletion. See the [two-seed check](../test/integration/pair_migration_test.go) for these comparisons.
+
 An incompatible class, missing historical mapping or missing deployment for a live Machine stops restore. Check the original ShootState, UID, pool names and zone order. Recover the matching profile and snapshot before retrying. Do not edit the Machine provider ID to work around an identity mismatch.
 
 ## Acceptance and recovery

@@ -21,6 +21,7 @@ import (
 	storage "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/sim"
 	registryserver "github.com/google/go-containerregistry/pkg/registry"
+	auth "k8s.io/api/authentication/v1"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -122,4 +123,20 @@ func (c tenant) checkBootstrap(t *testing.T, uid string, want int) {
 	if res.StatusCode != want {
 		t.Fatalf("bootstrap manifest returned HTTP %d, want %d", res.StatusCode, want)
 	}
+}
+
+// Issue new tokens for the target seed. Never copy seed-local metadata or finalizers.
+func (c tenant) freshCredentials(ctx context.Context, t *testing.T) *core.Secret {
+	t.Helper()
+	data := c.secret.DeepCopy().Data
+	for k, name := range map[string]string{"nodeToken": "gardener-nodes", "token": "gardener-machines"} {
+		sa := &core.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: c.network.Namespace}}
+		token := &auth.TokenRequest{}
+		must(t, c.api.SubResource("token").Create(ctx, sa, token))
+		if token.Status.Token == "" || token.Status.Token == string(data[k]) {
+			t.Fatal("expected a fresh service account token")
+		}
+		data[k] = []byte(token.Status.Token)
+	}
+	return &core.Secret{ObjectMeta: metav1.ObjectMeta{Name: c.secret.Name, Namespace: shootNS}, Data: data}
 }
