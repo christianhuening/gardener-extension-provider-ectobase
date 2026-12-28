@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	resources "github.com/gardener/gardener/pkg/apis/resources/v1alpha1"
 	kubeutils "github.com/gardener/gardener/pkg/utils/kubernetes"
+	"github.com/gardener/gardener/pkg/utils/managedresources"
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -87,7 +87,7 @@ func testMCMPermissions(t *testing.T, seed client.Client, config *rest.Config) {
 	if err := seed.Create(ctx, dep); err != nil {
 		t.Fatal(err)
 	}
-	applyManagedResource(t, seed, "extension-controlplane-seed")
+	applyManagedResource(t, seed, seed, "extension-controlplane-seed")
 	for _, n := range []int32{0, 1} {
 		if err := kubeutils.ScaleDeployment(ctx, c, key, n); err != nil {
 			t.Fatalf("scaling MCM: %v", err)
@@ -108,24 +108,12 @@ func testMCMPermissions(t *testing.T, seed client.Client, config *rest.Config) {
 }
 
 // The test API has no gardener-resource-manager. Install its inputs directly.
-func applyManagedResource(t *testing.T, seed client.Client, name string) {
+func applyManagedResource(t *testing.T, seed, target client.Client, name string) {
 	t.Helper()
 	ctx := t.Context()
-	mr := &resources.ManagedResource{}
-	if err := seed.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: name}, mr); err != nil {
-		t.Fatal(err)
-	}
-	secret := &core.Secret{}
-	if err := seed.Get(ctx, client.ObjectKey{Namespace: shootNS, Name: mr.Spec.SecretRefs[0].Name}, secret); err != nil {
-		t.Fatal(err)
-	}
-	for _, data := range secret.Data {
-		obj := &unstructured.Unstructured{}
-		if err := obj.UnmarshalJSON(data); err != nil {
-			t.Fatal(err)
-		}
-		if err := seed.Create(ctx, obj); err != nil {
-			t.Fatal(err)
-		}
+	objects, err := managedresources.GetObjects(ctx, seed, shootNS, name)
+	must(t, err)
+	for _, obj := range objects {
+		must(t, target.Create(ctx, obj))
 	}
 }

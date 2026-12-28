@@ -31,8 +31,8 @@ func testReconciliation(t *testing.T, c client.Client, config, restricted *rest.
 	}
 	create(&core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: shootNS}})
 	create(&core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}})
-	cluster, shoot, profile := exampleCluster(t)
-	create(cluster)
+	shoot, profile := exampleCluster(t)
+	create(clusterResource(t, shoot, profile))
 	// Use a dedicated namespace and a real, read-only service account token to
 	// stand in for Central. No write permission on EVPN Networks is granted.
 	meta := metav1.ObjectMeta{Name: "tenant-reader", Namespace: "tenant"}
@@ -50,30 +50,7 @@ func testReconciliation(t *testing.T, c client.Client, config, restricted *rest.
 	if err := c.Status().Update(ctx, n); err != nil {
 		t.Fatal(err)
 	}
-	i := &ext.Infrastructure{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: shootNS, Annotations: map[string]string{"gardener.cloud/operation": "reconcile"}}, Spec: ext.InfrastructureSpec{
-		DefaultSpec: ext.DefaultSpec{Type: "ectobase", ProviderConfig: shoot.Spec.Provider.InfrastructureConfig}, Region: "lab", SecretRef: core.SecretReference{Name: "cloudprovider", Namespace: shootNS}}}
-	create(i)
-	if err := wait.PollUntilContextTimeout(ctx, 150*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
-		if err := c.Get(ctx, client.ObjectKeyFromObject(i), i); err != nil {
-			return false, err
-		}
-		return i.Status.LastOperation != nil && i.Status.LastOperation.State == garden.LastOperationStateSucceeded, nil
-	}); err != nil {
-		t.Fatalf("infrastructure not reconciled: %v, operation %+v, error %+v", err, i.Status.LastOperation, i.Status.LastError)
-	}
-	if i.Status.NodesCIDR == nil || *i.Status.NodesCIDR != n.Spec.CIDR || i.Status.ProviderStatus == nil {
-		t.Fatal("missing infrastructure status")
-	}
-	cp := &ext.ControlPlane{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: shootNS, Annotations: map[string]string{"gardener.cloud/operation": "reconcile"}}, Spec: ext.ControlPlaneSpec{DefaultSpec: ext.DefaultSpec{Type: "ectobase"}, Region: i.Spec.Region, SecretRef: i.Spec.SecretRef, InfrastructureProviderStatus: i.Status.ProviderStatus}}
-	create(cp)
-	if err := wait.PollUntilContextTimeout(ctx, 150*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
-		if err := c.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
-			return false, err
-		}
-		return cp.Status.LastOperation != nil && cp.Status.LastOperation.State == garden.LastOperationStateSucceeded, nil
-	}); err != nil {
-		t.Fatalf("control plane not reconciled: %v, operation %+v, error %+v", err, cp.Status.LastOperation, cp.Status.LastError)
-	}
+	i := reconcileControlPlane(t, c, shoot, n)
 	testMCMPermissions(t, c, restricted)
 	testWorker(t, c, restricted, shoot, profile, i)
 	testCloudNode(t, c, config, n, i)
@@ -89,4 +66,34 @@ func testReconciliation(t *testing.T, c client.Client, config, restricted *rest.
 	if err := c.Get(ctx, client.ObjectKeyFromObject(n), n); err != nil {
 		t.Fatal("lost pre-existing network")
 	}
+}
+
+func reconcileControlPlane(t *testing.T, c client.Client, shoot *garden.Shoot, n *evpn.Network) *ext.Infrastructure {
+	t.Helper()
+	ctx := t.Context()
+	i := &ext.Infrastructure{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: shootNS, Annotations: map[string]string{"gardener.cloud/operation": "reconcile"}}, Spec: ext.InfrastructureSpec{
+		DefaultSpec: ext.DefaultSpec{Type: "ectobase", ProviderConfig: shoot.Spec.Provider.InfrastructureConfig}, Region: "lab", SecretRef: core.SecretReference{Name: "cloudprovider", Namespace: shootNS}}}
+	must(t, c.Create(ctx, i))
+	if err := wait.PollUntilContextTimeout(ctx, 150*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(i), i); err != nil {
+			return false, err
+		}
+		return i.Status.LastOperation != nil && i.Status.LastOperation.State == garden.LastOperationStateSucceeded, nil
+	}); err != nil {
+		t.Fatalf("infrastructure not reconciled: %v, operation %+v, error %+v", err, i.Status.LastOperation, i.Status.LastError)
+	}
+	if i.Status.NodesCIDR == nil || *i.Status.NodesCIDR != n.Spec.CIDR || i.Status.ProviderStatus == nil {
+		t.Fatal("missing infrastructure status")
+	}
+	cp := &ext.ControlPlane{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: shootNS, Annotations: map[string]string{"gardener.cloud/operation": "reconcile"}}, Spec: ext.ControlPlaneSpec{DefaultSpec: ext.DefaultSpec{Type: "ectobase"}, Region: i.Spec.Region, SecretRef: i.Spec.SecretRef, InfrastructureProviderStatus: i.Status.ProviderStatus}}
+	must(t, c.Create(ctx, cp))
+	if err := wait.PollUntilContextTimeout(ctx, 150*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(cp), cp); err != nil {
+			return false, err
+		}
+		return cp.Status.LastOperation != nil && cp.Status.LastOperation.State == garden.LastOperationStateSucceeded, nil
+	}); err != nil {
+		t.Fatalf("control plane not reconciled: %v, operation %+v, error %+v", err, cp.Status.LastOperation, cp.Status.LastError)
+	}
+	return i
 }

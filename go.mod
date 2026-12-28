@@ -13,6 +13,7 @@ require (
 	github.com/gardener/gardener/pkg/apis v1.156.1
 	github.com/gardener/machine-controller-manager v0.63.1
 	github.com/go-logr/logr v1.4.4
+	github.com/google/go-containerregistry v0.22.1
 	github.com/spf13/pflag v1.1.0
 	k8s.io/api v0.37.4
 	k8s.io/apiextensions-apiserver v0.37.4

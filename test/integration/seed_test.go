@@ -12,9 +12,10 @@ import (
 
 	evpn "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	compute "github.com/ectobase/ectobase/api/compute/v1alpha1"
-	"github.com/gardener/gardener/extensions/pkg/controller"
+	garden "github.com/gardener/gardener/pkg/client/kubernetes"
 	"github.com/gardener/gardener/pkg/extensions"
 	machine "github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
+	"github.com/go-logr/logr"
 	admission "k8s.io/api/admissionregistration/v1"
 	coordination "k8s.io/api/coordination/v1"
 	core "k8s.io/api/core/v1"
@@ -22,8 +23,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/christianhuening/gardener-extension-provider-ectobase/pkg/manager"
 )
@@ -32,42 +35,23 @@ func TestSeed(t *testing.T) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("use make integration with setup-envtest")
 	}
-	dir := filepath.Join(os.Getenv("GARDENER_DIR"), "example", "seed-crds")
-	paths := []string{filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networks.yaml"), filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networkleases.yaml")}
-	// ShootState captures references from all seed extension kinds.
-	for _, crd := range []string{
-		"extensions.gardener.cloud_clusters", "extensions.gardener.cloud_infrastructures", "extensions.gardener.cloud_controlplanes",
-		"extensions.gardener.cloud_workers", "extensions.gardener.cloud_operatingsystemconfigs", "extensions.gardener.cloud_backupentries",
-		"extensions.gardener.cloud_containerruntimes", "extensions.gardener.cloud_dnsrecords", "extensions.gardener.cloud_extensions",
-		"extensions.gardener.cloud_networks", "extensions.gardener.cloud_selfhostedshootexposures", "resources.gardener.cloud_managedresources",
-		"machine.sapcloud.io_machineclasses", "machine.sapcloud.io_machines", "machine.sapcloud.io_machinesets",
-		"machine.sapcloud.io_machinedeployments", "autoscaling.k8s.io_verticalpodautoscalers",
-	} {
-		paths = append(paths, filepath.Join(dir, "10-crd-"+crd+".yaml"))
-	}
-	testEnv := &envtest.Environment{CRDs: []*apiext.CustomResourceDefinition{machineFixture()}, CRDDirectoryPaths: paths, ErrorIfCRDPathMissing: true}
-	config, err := testEnv.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := testEnv.Stop(); err != nil {
-			t.Error(err)
+	seed, config := startSeed(t, true)
+	restricted, port, webhook := startExtension(t, seed, config)
+	t.Run("registration", func(t *testing.T) {
+		if webhook.ClientConfig.Service.Port == nil || *webhook.ClientConfig.Service.Port != 443 {
+			t.Fatal("unexpected webhook service port")
 		}
 	})
+	t.Run("controllers", func(t *testing.T) {
+		testReconciliation(t, seed, config, restricted)
+		admitDeployment(t, port, webhook, []byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"machine-controller-manager","namespace":"shoot--demo--test"},"spec":{"template":{"spec":{"containers":[{"name":"machine-controller-manager","image":"mcm"}]}}}}`))
+	})
+}
+
+func startExtension(t *testing.T, seed client.Client, config *rest.Config) (*rest.Config, int, admission.MutatingWebhook) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{controller.AddToScheme, evpn.AddToScheme, compute.AddToScheme, machine.AddToScheme} {
-		if err := add(scheme); err != nil {
-			t.Fatal(err)
-		}
-	}
-	metav1.AddToGroupVersion(scheme, machine.SchemeGroupVersion)
-	seed, err := client.New(config, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(cancel)
 	const ns = "extension-provider-ectobase"
 	if err := seed.Create(ctx, &core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
 		t.Fatal(err)
@@ -84,7 +68,7 @@ func TestSeed(t *testing.T) {
 	opts := manager.Options{Image: "registry.example.org/extension:v1", MCMImage: "registry.example.org/mcm:v1", Namespace: ns, HealthAddress: "0", WebhookHost: "127.0.0.1", WebhookPort: port, CertDir: t.TempDir()}
 	restricted := installChart(t, seed, config, ns)
 	go func() { done <- opts.Run(ctx, restricted) }()
-	defer func() {
+	t.Cleanup(func() {
 		cancel()
 		select {
 		case err := <-done:
@@ -94,7 +78,7 @@ func TestSeed(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Error("manager failed to stop")
 		}
-	}()
+	})
 	var webhook admission.MutatingWebhook
 	if err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
 		select {
@@ -126,13 +110,64 @@ func TestSeed(t *testing.T) {
 		t.Fatalf("expected heartbeat and CA-backed seed webhook: %v", err)
 	}
 
-	t.Run("registration", func(t *testing.T) {
-		if webhook.ClientConfig.Service.Port == nil || *webhook.ClientConfig.Service.Port != 443 {
-			t.Fatal("unexpected webhook service port")
+	return restricted, port, webhook
+}
+
+func evpnCRDs() []string {
+	return []string{filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networks.yaml"), filepath.Join(os.Getenv("EVPN_DIR"), "config", "crd", "bases", "evpn.ectobase.dev_networkleases.yaml")}
+}
+
+func startSeed(t *testing.T, withCentralFixture bool) (client.Client, *rest.Config) {
+	t.Helper()
+	dir := filepath.Join(os.Getenv("GARDENER_DIR"), "example", "seed-crds")
+	paths := []string{}
+	// ShootState captures references from all seed extension kinds.
+	for _, crd := range []string{
+		"extensions.gardener.cloud_clusters", "extensions.gardener.cloud_infrastructures", "extensions.gardener.cloud_controlplanes",
+		"extensions.gardener.cloud_workers", "extensions.gardener.cloud_operatingsystemconfigs", "extensions.gardener.cloud_backupentries",
+		"extensions.gardener.cloud_containerruntimes", "extensions.gardener.cloud_dnsrecords", "extensions.gardener.cloud_extensions",
+		"extensions.gardener.cloud_networks", "extensions.gardener.cloud_selfhostedshootexposures", "resources.gardener.cloud_managedresources",
+		"machine.sapcloud.io_machineclasses", "machine.sapcloud.io_machines", "machine.sapcloud.io_machinesets",
+		"machine.sapcloud.io_machinedeployments", "autoscaling.k8s.io_verticalpodautoscalers",
+	} {
+		paths = append(paths, filepath.Join(dir, "10-crd-"+crd+".yaml"))
+	}
+	testEnv := &envtest.Environment{CRDDirectoryPaths: paths, ErrorIfCRDPathMissing: true}
+	if withCentralFixture {
+		testEnv.CRDs = []*apiext.CustomResourceDefinition{machineFixture()}
+		testEnv.CRDDirectoryPaths = append(paths, evpnCRDs()...)
+	} else {
+		for _, kind := range []string{"servicemonitors", "prometheusrules"} {
+			testEnv.CRDDirectoryPaths = append(testEnv.CRDDirectoryPaths, filepath.Join(dir, "10-crd-monitoring.coreos.com_"+kind+".yaml"))
+		}
+	}
+	config := startAPI(t, testEnv)
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{garden.AddSeedSchemeToScheme, evpn.AddToScheme, compute.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	metav1.AddToGroupVersion(scheme, machine.SchemeGroupVersion)
+	seed, err := client.New(config, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return seed, config
+}
+
+func startAPI(t *testing.T, testEnv *envtest.Environment) *rest.Config {
+	t.Helper()
+	log.SetLogger(logr.Discard())
+	testEnv.UseExistingCluster = new(false)
+	config, err := testEnv.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := testEnv.Stop(); err != nil {
+			t.Error(err)
 		}
 	})
-	t.Run("controllers", func(t *testing.T) {
-		testReconciliation(t, seed, config, restricted)
-		testAdmission(t, port, webhook)
-	})
+	return config
 }

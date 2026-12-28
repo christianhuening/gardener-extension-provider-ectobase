@@ -27,7 +27,13 @@ Use [the operator guide](docs/operations.md) for all prerequisites, privileges, 
 
 Use the Go version from `go.mod`, Helm 4 and Linux. Run `make check` for chart lint, rendering, formatting, dependency checks, vet, tests, static build and CLI smoke test. Run `go test -race ./cmd/... ./pkg/...` for race detection. `make image` builds and smoke-tests the scratch image with Docker.
 
-The integration suite runs the extension under the Go race detector against disposable Kubernetes and etcd processes. Install a C compiler and enable cgo for this test. Run `make integration` again for each repetition because controller-runtime reserves controller names for the life of the process. It renders and installs the Helm resources, runs the manager as the chart service account, exercises reconciliation with restricted tenant credentials, and submits a TLS AdmissionReview. Gardenlet’s Worker component uses the example Shoot and CloudProfile to reconcile a hibernated pool. The suite checks class and OS Secret wiring and MCM scaling. A migration test uses separate seed namespaces, an in-memory garden store, and Gardener’s ShootState and Worker restore functions. It verifies a changed image mapping, both class revisions and target credential bindings. A separate node initialization check exercises the generated Shoot RBAC and the example tenant reader. It uses a Machine fixture and the EVPN NetworkLease CRD on the disposable API. The machine provider’s simulator test covers Central admission. Neither test requires a pre-existing cluster or local Docker.
+### Seed reconciliation
+
+`make integration` runs the extension under the race detector against disposable Kubernetes and etcd processes. Use a C compiler and enable cgo. Start a new test process for each repetition because controller-runtime reserves controller names for the life of a process.
+
+- The manager runs with Helm’s service account. The test checks a TLS AdmissionReview and reconciles the example Shoot and CloudProfile with a hibernated worker pool.
+- The migration test uses separate seed namespaces, an in-memory garden store and Gardener’s ShootState and Worker restore functions. It verifies a changed image mapping, both class revisions and target credential bindings.
+- The node initialization test uses the generated Shoot RBAC and the example tenant reader with a Machine fixture and the EVPN NetworkLease CRD.
 
 ```sh
 go mod download
@@ -35,4 +41,18 @@ go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.4-0.20261123
 KUBEBUILDER_ASSETS="$(setup-envtest use -p path 1.37.0)" make integration
 ```
 
-GitHub Actions runs checks, integration and image jobs on pull requests and main. A `vX.Y.Z` tag publishes the validated image to GHCR and the chart under `charts/provider-ectobase` with version `X.Y.Z`. Tag each repository independently and set `mcmImage` to the matching machine provider. Publishing requires package write permission and an operator-approved release.
+### Worker rollout across both providers
+
+Run `make pair` on Linux amd64 with Go, cgo, Helm, Bash, curl and sha256sum. The [test script](hack/test-pair.sh) downloads Kubernetes 1.37.0 tools and builds the Ectobase simulator, upstream MCM and Ectobase sidecar from pinned modules. It uses a temporary directory and removes it on exit. Allow space for the Go module and build caches. Neither integration command requires Docker or access to a cluster.
+
+The test runs separate seed, Shoot and Central APIs plus a private TLS registry. Gardener’s Worker component requests an active pool. The extension reconciles the infrastructure and control plane, generates a MachineClass and binds separate OS and cloud Secrets. The test submits gardenlet’s MCM Deployment to the TLS webhook and uses the returned patch. The controller and sidecar run with the generated service accounts and arguments, substituting local kubeconfigs and loopback ports for their pod equivalents.
+
+Upstream MCM creates a MachineSet and Machine. The sidecar provisions the VM and both disks. The test supplies an EVPN lease and a synthetic Node with the external cloud taint. The cloud-node controller must initialize its identity, topology and address. After a synthetic Ready event, the test checks bootstrap token revocation, Worker success and deletion through gardenlet. The Node, VM and disks must disappear and the existing network must survive.
+
+The simulator does not boot the OS or run an EVPN data plane. The [companion simulator test](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/blob/52926d4e2ea8aa725b94d3d39b7416704b390b8d49420f5acb7bf2c5c7151875/pkg/driver/sidecar_test.go) reads the actual config drive. Follow the [live qualification checklist](docs/operations.md#acceptance-and-recovery) for guest boot and reachability.
+
+To reuse test assets, set `ECTOBASE_SIM_BINARY` to an absolute path to the matching `ectoctl-sim` and `ECTOBASE_SIM_KUBERNETES_BINARIES` to a directory with `kube-apiserver`, `kube-controller-manager` and `etcd`. For long Unix socket paths, set `ECTOBASE_TEST_DIR` to a short, unused directory path. The test refuses to reuse an existing directory.
+
+### Pipelines
+
+GitHub Actions runs the checks, seed integration, provider pair and image jobs on pull requests and main. A `vX.Y.Z` tag publishes the validated image to GHCR and the chart under `charts/provider-ectobase` with version `X.Y.Z`. Tag each repository independently and set `mcmImage` to the matching machine provider. Publishing requires package write permission and an operator-approved release.
