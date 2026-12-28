@@ -92,8 +92,15 @@ func initializeNode(t *testing.T, target, api client.Client, shoot kubernetes.In
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	// Keep addresses distinct while a surge replica is joining the pool.
+	leases := &evpn.NetworkLeaseList{}
+	must(t, api.List(ctx, leases, client.InNamespace(n.Namespace)))
+	ip, mac := "10.12.0.9", "02:11:33:44:55:66"
+	if slices.ContainsFunc(leases.Items, func(l evpn.NetworkLease) bool { return l.Spec.IP == ip }) {
+		ip, mac = "10.12.0.10", "02:11:33:44:55:67"
+	}
 	lease := &evpn.NetworkLease{ObjectMeta: metav1.ObjectMeta{Namespace: n.Namespace, Name: string(vm.UID) + ".net0." + n.Name, OwnerReferences: []metav1.OwnerReference{{APIVersion: evpn.GroupVersion.String(), Kind: "Network", Name: n.Name, UID: n.UID}}},
-		Spec: evpn.NetworkLeaseSpec{IP: "10.12.0.9", MAC: "02:11:33:44:55:66", Machine: vm.Name, MachineID: string(vm.UID), Network: n.Name, Interface: "net0"}}
+		Spec: evpn.NetworkLeaseSpec{IP: ip, MAC: mac, Machine: vm.Name, MachineID: string(vm.UID), Network: n.Name, Interface: "net0"}}
 	must(t, api.Create(ctx, lease))
 	if err := central.Delete(ctx, lease); !apierrors.IsForbidden(err) {
 		t.Fatalf("expected a read-only lease reader, got %v", err)

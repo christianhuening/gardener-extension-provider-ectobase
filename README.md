@@ -47,14 +47,15 @@ Run `make pair` on Linux amd64 with Go, cgo, Helm, Bash, curl and sha256sum. The
 
 The test runs separate seed, Shoot and Central APIs plus a private TLS registry. Gardener’s Worker component requests an active pool. The extension reconciles the infrastructure and control plane, generates a MachineClass and binds separate OS and cloud Secrets. The test submits gardenlet’s MCM Deployment to the TLS webhook and uses the returned patch. The controller and sidecar run with the generated service accounts and arguments, substituting local kubeconfigs and loopback ports for their pod equivalents.
 
-The test follows one pool through four steps.
+The test follows one pool through five steps.
 
 1. Upstream MCM creates a MachineSet and Machine. The sidecar provisions the VM and two disks. The test supplies an EVPN lease and a synthetic Node with the external cloud taint. The cloud-node controller must initialize its identity, topology and address. The test marks the Node Ready and verifies token revocation and Worker success.
-2. The test requests hibernation of the running pool. The Worker actuator must scale both the MachineDeployment and MCM to zero. The VM, Node, disks and bootstrap tag must disappear. The original MachineClass, OS Secret and network must survive.
-3. Wake-up must create a new worker identity, Central VM and bootstrap token. The same initialization and revocation checks run again.
-4. Deletion through Gardener’s Worker component must also remove the class and OS Secret. The existing tenant network must survive.
+2. An image change in the CloudProfile triggers a rolling update. The test checks the replacement VM’s root Volume reference, a fresh bootstrap token and cleanup of the previous Machine, Node, VM, disks, bootstrap manifest, class and OS Secret.
+3. The test requests hibernation of the running pool. The Worker actuator must scale both the MachineDeployment and MCM to zero. The VM, Node, disks and bootstrap tag must disappear. The updated MachineClass, its OS Secret and the original network must survive.
+4. Wake-up must create a new worker identity, Central VM and bootstrap token. The same initialization and revocation checks run again.
+5. Deletion through Gardener’s Worker component must also remove the class and OS Secret. The existing tenant network must survive.
 
-The harness supplies the Shoot state that gardenlet normally writes into the seed Cluster resource. It applies the rendered ManagedResources, stops the two local MCM processes after observing zero desired replicas and restores the Deployment to one replica on wake. It starts fresh processes from the live Deployment. There is no pod scheduler or kubelet in this test. The harness also removes its synthetic EVPN lease after checking VM cleanup.
+The harness supplies the Shoot and CloudProfile state that gardenlet normally writes into the seed Cluster resource. It applies the rendered ManagedResources, stops the two local MCM processes after observing zero desired replicas and restores the Deployment to one replica on wake. It starts fresh processes from the live Deployment. There is no pod scheduler or kubelet in this test. The harness also removes each synthetic EVPN lease after checking VM cleanup.
 
 The simulator does not boot the OS or run an EVPN data plane. The [companion simulator test](https://github.com/christianhuening/machine-controller-manager-provider-ectobase/blob/cbfdbb52c5125eda1c24fb097d32831f13f8e2fbf2618c901417e20ed73df650/pkg/driver/sidecar_test.go) reads the actual config drive. Follow the [live qualification checklist](docs/operations.md#acceptance-and-recovery) for guest boot and reachability.
 

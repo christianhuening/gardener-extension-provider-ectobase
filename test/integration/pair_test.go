@@ -24,6 +24,7 @@ import (
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -61,31 +62,30 @@ func TestProviderPair(t *testing.T) {
 	}
 	stop := startMCM(t, seed, seedConfig, targetConfig)
 	t.Log("Started upstream MCM and the Ectobase sidecar with the TLS webhook patch")
-	first := pool.waitReady(ctx, t)
+	initial := pool.waitReady(ctx, t, "")
+	updated := pool.rollImage(ctx, t, initial)
 
 	// Exercise scale-down from a live MachineSet. The normal Worker deletion
 	// path alone would not detect failed MCM operations during hibernation.
-	pool.hibernate(ctx, t, first)
+	pool.hibernate(ctx, t, updated)
 	stop()
-	pool.checkReleased(ctx, t, first)
+	pool.checkReleased(ctx, t, updated)
 	t.Log("Worker hibernated, MCM stopped and disks released")
 
 	pool.setHibernation(ctx, t, false)
 	startMCM(t, seed, seedConfig, targetConfig)
-	second := pool.waitReady(ctx, t)
-	if first.worker.Spec.ProviderID == second.worker.Spec.ProviderID || first.vm.UID == second.vm.UID || first.bootstrapToken == second.bootstrapToken {
-		t.Fatal("wake-up must create a new worker, Central VM and bootstrap token")
-	}
-	if first.class.UID != second.class.UID || first.classOSSecret.UID != second.classOSSecret.UID {
+	resumed := pool.waitReady(ctx, t, "")
+	resumed.checkReplacement(t, updated)
+	resumed.checkReplacement(t, initial)
+	if updated.class.UID != resumed.class.UID || updated.classOSSecret.UID != resumed.classOSSecret.UID {
 		t.Fatal("wake-up replaced the retained MachineClass or OS data")
 	}
-	t.Log("Worker resumed with a new identity and the original class")
+	t.Log("Worker resumed with a new identity and the updated class")
 
 	must(t, component.Destroy(ctx))
 	must(t, component.WaitCleanup(ctx))
-	pool.checkReleased(ctx, t, second)
-	requireAbsent(ctx, t, seed, client.ObjectKeyFromObject(second.class), &machine.MachineClass{})
-	requireAbsent(ctx, t, seed, client.ObjectKeyFromObject(second.classOSSecret), &core.Secret{})
+	pool.checkReleased(ctx, t, resumed)
+	pool.checkClassRemoved(ctx, t, resumed)
 }
 
 type workerPool struct {
@@ -106,7 +106,7 @@ type activeWorker struct {
 	bootstrapToken string
 }
 
-func (p workerPool) waitReady(ctx context.Context, t *testing.T) activeWorker {
+func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous types.UID) activeWorker {
 	t.Helper()
 	seed, target, central := p.seed, p.target, p.central
 	// The parent controller creates a Machine from the MachineDeployment
@@ -119,6 +119,8 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T) activeWorker {
 		if err := seed.List(ctx, machines, client.InNamespace(shootNS)); err != nil {
 			return false, err
 		}
+		// During a surge rollout both the previous and replacement Machines exist.
+		machines.Items = slices.DeleteFunc(machines.Items, func(m machine.Machine) bool { return m.UID == previous })
 		if len(machines.Items) != 1 {
 			return false, nil
 		}
@@ -131,6 +133,15 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T) activeWorker {
 	})
 	if err != nil {
 		t.Fatalf("sidecar did not launch the VM: %v (phase %q, VM %q)", err, worker.Status.CurrentStatus.Phase, vm.Status.State)
+	}
+	if previous != "" {
+		// The old Machine is still healthy. It must not satisfy the rollout
+		// while the replacement has no Node.
+		resource, err := p.component.Get(ctx)
+		must(t, err)
+		if op := resource.Status.LastOperation; op == nil || op.State != garden.LastOperationStateProcessing {
+			t.Fatal("expected rollout in progress until the replacement node is Ready")
+		}
 	}
 	key := client.ObjectKeyFromObject(worker)
 	if owner := metav1.GetControllerOf(worker); owner == nil || owner.Kind != "MachineSet" {
@@ -188,6 +199,76 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T) activeWorker {
 	must(t, p.component.Wait(ctx))
 	t.Log("Worker ready with matching Node identity and revoked token")
 	return activeWorker{worker: worker, vm: vm, class: class, classOSSecret: data, registeredNode: registration, bootstrapToken: token}
+}
+
+func (w activeWorker) checkReplacement(t *testing.T, previous activeWorker) {
+	t.Helper()
+	if w.worker.Spec.ProviderID == previous.worker.Spec.ProviderID || w.vm.UID == previous.vm.UID || w.bootstrapToken == previous.bootstrapToken {
+		t.Fatal("expected a fresh worker identity, Central VM and bootstrap token")
+	}
+}
+
+func (p workerPool) checkClassRemoved(ctx context.Context, t *testing.T, w activeWorker) {
+	t.Helper()
+	requireAbsent(ctx, t, p.seed, client.ObjectKeyFromObject(w.class), &machine.MachineClass{})
+	requireAbsent(ctx, t, p.seed, client.ObjectKeyFromObject(w.classOSSecret), &core.Secret{})
+}
+
+// The rollout must preserve the deployment, leave a single owned set for
+// the desired class and prune the previous set even if it finishes quickly.
+func (p workerPool) singleSetOwner(ctx context.Context, t *testing.T, w activeWorker) types.UID {
+	t.Helper()
+	sets := &machine.MachineSetList{}
+	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := p.seed.List(ctx, sets, client.InNamespace(shootNS)); err != nil {
+			return false, err
+		}
+		return len(sets.Items) == 1, nil
+	})
+	if err != nil {
+		t.Fatalf("expected one MachineSet, found %d: %v", len(sets.Items), err)
+	}
+	set := &sets.Items[0]
+	owner := metav1.GetControllerOf(set)
+	if owner == nil || owner.Kind != "MachineDeployment" || !metav1.IsControlledBy(w.worker, set) || set.Spec.Template.Spec.Class.Name != w.class.Name {
+		t.Fatal("unexpected MachineSet ownership or class")
+	}
+	return owner.UID
+}
+
+func (p workerPool) rollImage(ctx context.Context, t *testing.T, previous activeWorker) activeWorker {
+	t.Helper()
+	deployment := p.singleSetOwner(ctx, t, previous)
+	cluster := &ext.Cluster{}
+	must(t, p.seed.Get(ctx, client.ObjectKey{Name: shootNS}, cluster))
+	profile := &garden.CloudProfile{}
+	must(t, json.Unmarshal(cluster.Spec.CloudProfile.Raw, profile))
+	var cfg apis.CloudProfileConfig
+	must(t, apis.Decode(profile.Spec.ProviderConfig, "CloudProfileConfig", &cfg))
+	const updated = "registry.example.org/images/worker:updated"
+	cfg.Images[0].Reference = updated
+	var err error
+	profile.Spec.ProviderConfig, err = apis.Encode(cfg)
+	must(t, err)
+	cluster.Spec.CloudProfile.Raw, err = json.Marshal(profile)
+	must(t, err)
+	must(t, p.seed.Update(ctx, cluster))
+	must(t, p.component.Deploy(ctx))
+
+	next := p.waitReady(ctx, t, previous.worker.UID)
+	next.checkReplacement(t, previous)
+	if p.singleSetOwner(ctx, t, next) != deployment || next.class.UID == previous.class.UID || next.classOSSecret.UID == previous.classOSSecret.UID {
+		t.Fatal("expected a new class and OS Secret on the original deployment")
+	}
+	root := &storage.Volume{}
+	must(t, p.central.api.Get(ctx, client.ObjectKey{Namespace: next.vm.Namespace, Name: next.vm.Spec.Volumes[0].VolumeRef.Name}, root))
+	if root.Spec.Source == nil || root.Spec.Source.Image == nil || root.Spec.Source.Image.Reference != updated {
+		t.Fatal("Central did not provision the updated root image")
+	}
+	p.checkReleased(ctx, t, previous)
+	p.checkClassRemoved(ctx, t, previous)
+	t.Log("Updated the root image and removed the superseded worker, class and OS data")
+	return next
 }
 
 func (p workerPool) setHibernation(ctx context.Context, t *testing.T, enabled bool) {
