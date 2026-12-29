@@ -22,7 +22,11 @@ jobs:
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
         with:
           version: v4.3.3
-      - run: make check
+      - name: Run fast checks with integration variables already set
+        env:
+          KUBEBUILDER_ASSETS: ${{ github.workspace }}/missing-envtest
+          ECTOBASE_TEST_MCM: ${{ github.workspace }}/missing-mcm
+        run: make check
 
   integration:
     runs-on: ubuntu-latest

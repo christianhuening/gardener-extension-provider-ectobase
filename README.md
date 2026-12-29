@@ -27,6 +27,12 @@ Use [the operator guide](docs/operations.md) for all prerequisites, privileges, 
 
 Use the Go version from `go.mod`, Helm 4 and Linux. Run `make check` for chart lint, rendering, formatting, dependency checks, vet, tests, static build and CLI smoke test. The [release test](test/examples/release_test.go) packages the chart using the version in the Extension example and checks both default images against the example. Run `go test -race ./cmd/... ./pkg/...` for race detection. `make image` builds and smoke-tests the scratch image with Docker.
 
+`make test`, `make check` and `go test ./...` run the fast suite, including the Helm
+examples. Exporting `KUBEBUILDER_ASSETS` or `ECTOBASE_TEST_MCM` no longer starts a
+control plane. Use `make integration` for the seed tests or `make pair` for a
+worker rollout. These commands supply the fixtures and select the suite with
+`-seed` or `-pair` on the integration test binary.
+
 ### Seed reconciliation
 
 `make integration` runs the extension under the race detector against disposable Kubernetes and etcd processes. Use a C compiler and enable cgo. Start a new test process for each repetition because controller-runtime reserves controller names for the life of a process.

@@ -5,6 +5,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -39,11 +40,16 @@ import (
 	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
+var pairTest = flag.Bool("pair", false, "run the worker rollout across both providers (make pair)")
+
 // TestProviderPair exercises the handoff from the Gardener worker delegate to
 // the pinned sidecar across seed, Shoot and Central APIs. No real guest runs in the simulator.
 func TestProviderPair(t *testing.T) {
-	if os.Getenv("ECTOBASE_TEST_MCM") == "" {
+	if !*pairTest {
 		t.Skip("use make pair")
+	}
+	if os.Getenv("ECTOBASE_TEST_MCM") == "" {
+		t.Fatal("make pair requires ECTOBASE_TEST_MCM")
 	}
 	// Bound all rollout waits together, leaving five minutes of the Go
 	// test timeout for stopping the simulator and the disposable Kubernetes APIs.
