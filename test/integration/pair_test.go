@@ -176,6 +176,9 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous *activ
 	if worker.Spec.ProviderID != provider.ID(vm.Namespace, worker.Name, string(worker.UID)) || worker.Labels[machine.NodeLabelKey] != vm.Name || len(vm.Spec.Volumes) != 2 {
 		t.Fatal("incorrect provider ID, node binding or disk count")
 	}
+	if vm.Spec.EvictionStrategy != "" {
+		t.Fatal("worker creation changed the default eviction strategy without a replacement controller")
+	}
 	t.Logf("Central is running %s with two volumes", vm.Name)
 	central.checkBootstrap(t, string(worker.UID), http.StatusOK)
 	tokens := &core.SecretList{}
@@ -222,11 +225,15 @@ func (p workerPool) waitReady(ctx context.Context, t *testing.T, previous *activ
 		if err := seed.Get(ctx, key, worker); err != nil {
 			return false, err
 		}
+		if err := target.Get(ctx, client.ObjectKeyFromObject(node), node); err != nil {
+			return false, err
+		}
 		tokenErr := target.Get(ctx, tokenKey, &core.Secret{})
-		return worker.Status.CurrentStatus.Phase == machine.MachineRunning && apierrors.IsNotFound(tokenErr), client.IgnoreNotFound(tokenErr)
+		return worker.Status.CurrentStatus.Phase == machine.MachineRunning && node.Labels["node.gardener.cloud/machine-name"] == worker.Name &&
+			apierrors.IsNotFound(tokenErr), client.IgnoreNotFound(tokenErr)
 	})
 	if err != nil {
-		t.Fatalf("expected Running and token revocation: %v (phase %q)", err, worker.Status.CurrentStatus.Phase)
+		t.Fatalf("expected Running, Node binding and token revocation: %v (phase %q)", err, worker.Status.CurrentStatus.Phase)
 	}
 
 	must(t, p.component.Wait(ctx))

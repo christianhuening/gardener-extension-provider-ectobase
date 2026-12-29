@@ -87,6 +87,35 @@ After restore the seed Machine has a new Kubernetes UID. Its provider ID must st
 
 Before starting MCM, the extension checks any existing Machine against the saved provider ID, class and deployment. It also checks the class, selector and deployment of an existing MachineSet. A name collision, incompatible class, missing historical mapping or missing deployment for a live Machine stops restore. Check the original ShootState, UID, pool names and zone order. Recover the matching profile and snapshot before retrying. Do not edit the Machine provider ID to work around an identity mismatch.
 
+## Planned host and cell drains
+
+The driver leaves the eviction strategy unset. **Keep it unset for Gardener workers.** With
+`External`, Central waits indefinitely for another controller to replace the worker.
+The cloud-node controller only reports what it sees. MCM starts ordinary termination by
+accepting deletion before it drains the Node, and can force progress after retries. This
+path cannot guarantee cancellation or respect for a blocked PodDisruptionBudget.
+
+To investigate a Machine already waiting for external replacement, compare the worker identities.
+Use the Shoot for the first command, the seed for the second and Central for the third.
+
+```sh
+kubectl --context "$SHOOT" get node "$NODE" -o custom-columns='ID:.spec.providerID,CENTRAL:.metadata.labels.gardener\.ectobase\.dev/central-machine-uid'
+kubectl --context "$SEED" -n "$SHOOT_NAMESPACE" logs deployment/cloud-controller-manager --since=30m | grep 'Central is waiting for worker replacement'
+kubectl --context "$CENTRAL" -n "$TENANT" get machines.compute.ectobase.dev "$NODE" -o json | jq '{uid: .metadata.uid, generation: .metadata.generation, strategy: .spec.evictionStrategy, requests: [.status.conditions[]? | select(.type == "EvictionRequested") | {status, reason, observedGeneration}]}'
+```
+
+The label records the Central Machine UID at Node initialization. It survives a seed move
+alongside the provider ID. Older Nodes may lack it, and an existing value is preserved.
+Node labels are mutable. Never use one to authorize eviction or deletion.
+
+The cloud-node controller checks initialized Nodes on startup and at five-minute intervals
+while running. For a bound MCM worker it confirms a current `HostDrain` or `CellDrain`
+with a second Machine read after resolving the address. The record can repeat. A short
+request can disappear between checks. An identity conflict, a failed lookup or a missing
+or zero Machine generation suppresses the diagnostic. Central versions without
+[Machine generation tracking](https://github.com/ectobase/ectobase/issues/55) require manual inspection.
+Recheck the live Machine UID, placement and drain with the operator before intervening.
+
 ## Acceptance and recovery
 
 - A Ready worker must have `ectobase://<tenant>/<machine>/<original-seed-uid>`, the correct instance type and topology, the IP in `<central-uid>.net0.<network>` and no `node.cloudprovider.kubernetes.io/uninitialized` taint. The controller checks the lease against the central Machine UID and Network owner. Resolve identity conflicts before retrying. For an unauthorized lookup check `nodeToken` expiry. A forbidden lookup means the tenant Role or binding needs attention. A missing lease can mean that EVPN allocation is still in progress.
