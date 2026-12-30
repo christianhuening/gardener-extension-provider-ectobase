@@ -56,4 +56,4 @@ export ECTOBASE_TEST_MCM="$work/machine-controller-manager"
 export ECTOBASE_TEST_DRIVER="$work/machine-controller-manager-provider-ectobase"
 CGO_ENABLED=0 go -C "$mcm" build -mod=readonly -trimpath -ldflags="-s -w" -o "$ECTOBASE_TEST_MCM" ./cmd/machine-controller-manager
 CGO_ENABLED=0 go -C "$MCM_PROVIDER_DIR" build -mod=readonly -trimpath -ldflags="-s -w" -o "$ECTOBASE_TEST_DRIVER" ./cmd/machine-controller-manager-provider-ectobase
-go test -race -count=1 -timeout=12m -v -run '^TestProviderPair$' ./test/integration
+go test -race -count=1 -timeout=12m -v ./test/integration -args -pair

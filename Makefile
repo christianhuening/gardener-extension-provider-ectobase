@@ -29,7 +29,7 @@ integration:
 	test -n "$(KUBEBUILDER_ASSETS)"
 	GARDENER_DIR="$$(go list -m -f '{{.Dir}}' github.com/gardener/gardener)" \
 	EVPN_DIR="$$(go list -m -f '{{.Dir}}' github.com/ectobase/ectobase-provider-evpn)" \
-	go test -race -count=1 -timeout=3m -v -skip '^TestProviderPair$$' ./test/integration
+	go test -race -count=1 -timeout=3m -v ./test/integration -args -seed
 
 pair:
 	./hack/test-pair.sh

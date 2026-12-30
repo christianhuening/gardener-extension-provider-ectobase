@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"flag"
 	"net"
 	"os"
 	"path/filepath"
@@ -31,10 +32,20 @@ import (
 	"github.com/ectobase/gardener-extension-provider-ectobase/pkg/manager"
 )
 
-func TestSeed(t *testing.T) {
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("use make integration with setup-envtest")
+var seedTests = flag.Bool("seed", false, "run seed integration tests (make integration)")
+
+func requireSeedTests(t *testing.T) {
+	t.Helper()
+	if !*seedTests {
+		t.Skip("use make integration")
 	}
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Fatal("make integration requires KUBEBUILDER_ASSETS")
+	}
+}
+
+func TestSeed(t *testing.T) {
+	requireSeedTests(t)
 	seed, config := startSeed(t, true)
 	restricted, port, webhook := startExtension(t, seed, config, manager.Options.Run)
 	t.Run("registration", func(t *testing.T) {
@@ -177,9 +188,7 @@ func startAPI(t *testing.T, testEnv *envtest.Environment) (*rest.Config, error) 
 
 // envtest starts both subprocesses before it tries to install the CRDs.
 func TestSeedStartupCleanup(t *testing.T) {
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("use make integration")
-	}
+	requireSeedTests(t)
 	env := &envtest.Environment{ErrorIfCRDPathMissing: true, CRDDirectoryPaths: []string{filepath.Join(t.TempDir(), "missing.yaml")}}
 	var dirs []string
 	t.Cleanup(func() {
