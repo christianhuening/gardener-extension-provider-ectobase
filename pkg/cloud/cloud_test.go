@@ -67,6 +67,9 @@ func TestCloudNodeControllerInitializesWorker(t *testing.T) {
 	if updated.Spec.ProviderID != "ectobase://tenant/worker-1/seed-uid" || updated.Labels[core.LabelTopologyZone] != "lab-b" || updated.Labels[core.LabelTopologyRegion] != "lab" || updated.Labels[core.LabelInstanceTypeStable] != "small" {
 		t.Fatalf("missing node identity: %v %v", updated.Spec.ProviderID, updated.Labels)
 	}
+	if got := updated.Labels["gardener.ectobase.dev/central-machine-uid"]; got != "central-uid" {
+		t.Errorf("Node identifies Central Machine %q, want central-uid", got)
+	}
 	if len(updated.Spec.Taints) != 1 || updated.Spec.Taints[0].Key != "dedicated" {
 		t.Errorf("unexpected taints: %v", updated.Spec.Taints)
 	}

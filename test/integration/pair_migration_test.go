@@ -277,6 +277,9 @@ func (m migration) checkResources(ctx context.Context, t *testing.T, p workerPoo
 	if node.UID != m.original.node.UID || node.Spec.ProviderID != m.original.worker.Spec.ProviderID || node.DeletionTimestamp != nil || !ready {
 		t.Fatal("lost original Node")
 	}
+	if node.Labels["gardener.ectobase.dev/central-machine-uid"] != string(m.original.vm.UID) {
+		t.Fatal("restored Node lost the original Central Machine UID")
+	}
 	for key, id := range m.disks {
 		disk := &storage.Volume{}
 		must(t, p.central.api.Get(ctx, key, disk))

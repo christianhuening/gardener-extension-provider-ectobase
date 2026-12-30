@@ -131,6 +131,9 @@ func initializeNode(t *testing.T, target client.Client, shoot kubernetes.Interfa
 	if err != nil {
 		t.Fatalf("node initialization failed: %v, id %q, addresses %v, taints %v", err, node.Spec.ProviderID, node.Status.Addresses, node.Spec.Taints)
 	}
+	if got := node.Labels["gardener.ectobase.dev/central-machine-uid"]; got != string(vm.UID) {
+		t.Fatalf("initialized Node identifies Central Machine %q, want %q", got, vm.UID)
+	}
 	return registeredNode{node: node, lease: lease}
 }
 

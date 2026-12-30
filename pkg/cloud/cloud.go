@@ -26,6 +26,8 @@ import (
 	"github.com/ectobase/machine-controller-manager-provider-ectobase/pkg/provider"
 )
 
+const centralUIDLabel = "gardener.ectobase.dev/central-machine-uid"
+
 type Cloud struct {
 	central   client.Reader
 	clusterID string
@@ -135,9 +137,11 @@ func (c *Cloud) InstanceMetadata(ctx context.Context, n *core.Node) (*cloudprovi
 		(lease.Spec.Machine != "" && lease.Spec.Machine != vm.Name) || lease.Spec.Interface != "net0" || lease.Spec.Network != c.network.Network {
 		return nil, fmt.Errorf("unverified EVPN lease for Machine %s", vm.Name)
 	}
+	c.reportDrain(ctx, n, vm)
 	return &cloudprovider.InstanceMetadata{
 		ProviderID: provider.ID(vm.Namespace, vm.Name, vm.Labels[provider.UIDLabel]), InstanceType: vm.Spec.MachineClassRef.Name,
 		Zone: vm.Labels[provider.ZoneLabel], Region: vm.Labels[provider.RegionLabel],
-		NodeAddresses: []core.NodeAddress{{Type: core.NodeInternalIP, Address: lease.Spec.IP}, {Type: core.NodeHostName, Address: vm.Name}},
+		AdditionalLabels: map[string]string{centralUIDLabel: string(vm.UID)},
+		NodeAddresses:    []core.NodeAddress{{Type: core.NodeInternalIP, Address: lease.Spec.IP}, {Type: core.NodeHostName, Address: vm.Name}},
 	}, nil
 }
